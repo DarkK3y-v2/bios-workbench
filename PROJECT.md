@@ -2,7 +2,7 @@
 
 **Aktive Bearbeitung** – frei.
 
-**Git · 13.12.2026** – Auf ausdrücklichen Nutzerwunsch lokales Repository auf main eingerichtet. Die Ausnahme zur Git-Regel gilt für die Einrichtung samt Erstcommit. Kein Remote. Nur Quellstand, eingebetteter Menüindex, Cargo-Dateien und Projektdokumentation. Database/, Originals/, Screenshots/, target/, ZIPs und lokale KI-Konfiguration bleiben separat. Für datenabhängige Tests sind die lokalen Originale nötig. Vor Veröffentlichung Dokumentation und Bildindex auf private Angaben und Rechte prüfen.
+**Git · 13.12.2026** – Auf ausdrücklichen Nutzerwunsch lokales Repository auf main eingerichtet. Privates Remote origin unter https://github.com/DarkK3y-v2/bios-workbench eingerichtet. Nutzerfreigabe für Einrichtung und ersten Upload von main. Nur Quellstand, eingebetteter Menüindex, Cargo-Dateien und Projektdokumentation. Database/, Originals/, Screenshots/, target/, ZIPs und lokale KI-Konfiguration bleiben separat. Für datenabhängige Tests sind die lokalen Originale nötig. Vor Veröffentlichung Dokumentation und Bildindex auf private Angaben und Rechte prüfen.
 
 **Restprüfung · 13.12.2026** – [RESEARCH.md, Abschnitt 7](RESEARCH.md#7-restprüfung-und-dynamische-bios-simulation--13122026). 4.70 AMITSE bestätigt 8/8 Reiter in Bildreihenfolge, strukturelle Gegenproben 3.25/4.20. Q014D SystemAccess und Q019B AmiAmdSbSuppressIfSetupData bleiben ohne Laufzeitbeleg. Bild 122 belegt Q28D0 Standard historisch. Alle drei ohne eindeutige A25-Zuordnung. ECO-Labels stützen die Hypothese dynamischer Ergänzung. Öffentliche X300M-Profile haben ein anderes Layout. Keine zusätzliche Bibliothek erforderlich. Isolierte JS-Prüfung, kein Gerätezugriff. 16 Anwendungsdateien per SHA-256 abgeglichen.
 

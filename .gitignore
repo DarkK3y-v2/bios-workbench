@@ -14,3 +14,12 @@
 !/src/*.css
 !/src/index.html
 !/src/screens-4.70.json
+
+!/docs/
+/docs/*
+!/docs/guide-de.md
+!/docs/images/
+/docs/images/*
+!/docs/images/boot.jpg
+!/docs/images/profiles.jpg
+!/docs/images/versions.jpg

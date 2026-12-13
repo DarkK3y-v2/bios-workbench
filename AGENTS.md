@@ -1,0 +1,12 @@
+# Verbindliche Arbeitsregeln
+
+- Behandle `Originals/` und `Screenshots/` ausschließlich lesend. Erhalte das reale BIOS unter allen Umständen. Flashen, Firmwaremodifikationen, NVRAM-Schreibzugriffe und unautorisierte Systemänderungen sind untersagt. Updates betreffen ausschließlich die lokale Datenbank.
+- Halte private Daten lokal. Vermeide zusätzliche Kosten und unautorisierte Übertragungen. Die Anwendung muss ohne KI funktionieren. Weise für BIOS-Daten die Quelle nach und kennzeichne Hypothesen und unbekannte Werte.
+
+- Lies vor der Arbeit diese Datei, `README.md` und `PROJECT.md`. Prüfe den für die Aufgabe relevanten Dateistand. Halte alles, was zur Fortsetzung nötig ist, im Projektordner fest. Verwende relative Pfade und setze weder frühere Chats noch Zugriff auf ein bestimmtes Konto voraus. Speichere keine Zugangsdaten.
+- Es bearbeitet jeweils nur eine Person oder ein Agent den Projektordner. Trage Aufgabe und Bearbeiter zu Beginn in `PROJECT.md` ein. Bei einem offenen Eintrag klärt der übernehmende Mitarbeiter, ob die Bearbeitung beendet oder freigegeben ist. Prüft bei einem Abbruch den tatsächlichen Dateistand vor der Fortsetzung.
+- Aktualisiere `PROJECT.md` während der Arbeit. Halte relevante Entscheidungen mit kurzem Grund, überprüfbare Zwischenergebnisse, Hindernisse und den nächsten konkreten Schritt fest, sobald sie feststehen. Gib bei offenen Prüfungen an, was noch zu prüfen ist. Aktualisiere den Stand auch vor einer geplanten Unterbrechung und gib den Eintrag zur aktiven Bearbeitung bei der Übergabe frei.
+- KISS und YAGNI haben Vorrang. Wähle die einfachste zuverlässige Lösung für den belegten Bedarf. Nutze vorhandene Dateien und Ordner und bewahre relevante Inhalte. Ergänze Dateien, Ordner, Skripte und Funktionen nur bei nachgewiesenem Bedarf.
+- Verwende kein Git, keine externen Projektverwaltungsdienste, keine zusätzlichen Frameworks und keine vorsorglichen Automatisierungen. Halte die Dokumentation knapp. Projektbeschreibung und Bedienung stehen in `README.md`, der aktuelle Entwicklungsstand in `PROJECT.md`.
+
+- Die Datei Qwen.md beschreibt die verfügbare lokale KI-Infrastruktur. Lokale KI-Modelle und native Codex-Subagenten dürfen eigenständig eingesetzt werden, sofern dies Qualität oder Ressourceneffizienz verbessert. Die Verantwortung für sämtliche Ergebnisse verbleibt beim Hauptagenten.

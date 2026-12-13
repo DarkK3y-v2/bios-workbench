@@ -1,0 +1,16 @@
+# Track only reviewed project files. Private data and local builds stay local.
+/*
+!/.gitignore
+!/Cargo.toml
+!/Cargo.lock
+!/AGENTS.md
+!/README.md
+!/PROJECT.md
+!/RESEARCH.md
+!/src/
+/src/*
+!/src/*.rs
+!/src/*.js
+!/src/*.css
+!/src/index.html
+!/src/screens-4.70.json

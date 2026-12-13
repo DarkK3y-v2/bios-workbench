@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BIOS Workbench</title>
+<style>/* STYLE */</style>
+</head>
+<body>
+<header>
+  <button id="openRail" aria-label="Page menu">☰</button>
+  <div class="brand"><i class="chip"></i>BIOS <span>Workbench</span></div>
+  <nav id="tabs" aria-label="Workspace">
+    <button data-tab="bios">BIOS</button>
+    <button data-tab="profiles">Profiles</button>
+    <button data-tab="diff">Versions</button>
+    <button data-tab="browse" hidden>Explorer</button>
+    <button data-tab="sources">Sources</button>
+  </nav>
+  <div id="find"></div>
+  <div class="modeChoice" role="group" aria-label="Workspace mode">
+    <button id="basic" aria-pressed="true">Basic</button>
+    <button id="expert" aria-pressed="false">Expert</button>
+  </div>
+  <select id="theme" hidden title="Appearance" aria-label="Appearance">
+    <option value="light">Light</option><option value="dark" selected>Dark</option><option value="oled">OLED</option>
+  </select>
+</header>
+<div id="loading" role="status">Analyzing firmware and profiles locally …</div>
+<main id="workspace" hidden>
+  <nav id="boardtabs" aria-label="BIOS tabs" hidden></nav>
+  <aside id="rail">
+    <div class="board"><small>ASROCK</small><h2>X870E Nova WiFi</h2><div id="device"></div></div>
+    <div id="setup"></div>
+    <div id="tree"></div>
+  </aside>
+  <section id="center">
+    <div id="controls"></div>
+    <div id="filters"></div>
+    <div id="settingPath"></div>
+    <div id="columns"></div>
+    <div id="rows"></div>
+  </section>
+  <button id="shade" hidden aria-label="Close sidebar"></button>
+  <section id="inspector" aria-label="Details"></section>
+</main>
+<footer><button id="settings" aria-label="Settings" title="Settings and imports" disabled></button><span class="protected"><i></i>BIOS read-only</span><button id="status" title="View sources and check results"></button><span id="counts"></span></footer>
+<dialog id="preferences" aria-labelledby="prefTitle">
+  <div class="first"><h1 id="prefTitle">Settings</h1><button id="prefClose" aria-label="Close" autofocus>×</button></div>
+  <small>Local Import</small>
+  <p class="note">After selection, the verified file is copied into the local database. Originals and BIOS remain unchanged.</p>
+  <div class="imports">
+    <button id="biosImport"><strong>BIOS version</strong><span>Select ASRock ZIP …</span></button>
+    <button id="planImport"><strong>Plan as copy</strong><span>Workbench JSON …</span></button>
+    <button id="profileImport"><strong>BIOS profile</strong><span>Select A25 file …</span></button>
+  </div>
+  <label class="check advancedOnly"><input type="checkbox" id="catalog">Match unknown ZIPs against the ASRock catalog</label>
+  <p class="note">3.25, 4.20, 4.60 and 4.70 can be verified offline. Expert mode can verify other versions against the public catalog. Profiles require BIOS 3.25 or 4.70.</p>
+  <div id="importResult" role="status"></div>
+  <details id="portablePrefs">
+    <summary>Portable full backup</summary>
+    <p class="note">Local ZIP with application, firmware, profiles, plans, history, settings and existing BIOS images. Contains private data in plain text. Previous exports and backups remain separate.</p>
+    <button class="action" id="portable">Create and verify ZIP</button>
+    <p class="note" role="status" id="portableResult"></p>
+    <p class="note">Restore · Extract ZIP completely into a new, empty folder and open bios-workbench.exe there. The current installation remains intact.</p>
+  </details>
+  <details id="systemPrefs">
+    <summary>My system and my goal</summary>
+    <p id="detected" class="note"></p>
+    <p class="note">Custom details for classifying recommendations. Stored locally only.</p>
+    <label>Goal<select id="goal"><option value="balanced">Balanced</option><option value="gaming">Gaming</option><option value="quiet">Quiet</option><option value="speed">Performance</option><option value="stable">Stability</option><option value="eco">Efficiency</option></select></label>
+    <label>RAM modules<select id="modules"><option value="">Unknown</option><option>1</option><option>2</option><option>4</option></select></label>
+    <label>Memory kit<input id="ram" maxlength="80"></label>
+    <label>Cooling<input id="cooling" maxlength="80"></label>
+    <label>Graphics card<input id="gpu" maxlength="80"></label>
+    <button class="action" id="saveSystem">Save locally</button>
+    <span role="status" id="systemResult"></span>
+  </details>
+  <div class="prefSection">
+    <label for="prefTheme">Appearance</label>
+    <select id="prefTheme"></select>
+  </div>
+  <label class="check"><input type="checkbox" id="compact">Compact rows in BIOS and comparison</label>
+  <div id="compactResult" role="status"></div>
+  <label class="check"><input type="checkbox" id="prefExpert">Expert view with Explorer and firmware details</label>
+  <div class="prefSection">
+    <strong>Firmware updates</strong><button class="action" id="checkNow">Check now</button>
+  </div>
+  <label class="check"><input type="checkbox" id="prefAuto">Check for new versions on startup</label>
+  <p class="note">Checks the ASRock catalog for stable releases. No download or installation.</p>
+  <div class="note" id="updateResult" role="status"></div>
+  <p class="note">F1 opens the keyboard help in the main view.</p>
+</dialog>
+<dialog id="editor" aria-labelledby="editTitle"></dialog>
+<template id="silicon">
+<svg viewBox="0 0 310 180" fill="none" stroke="currentColor" aria-hidden="true">
+  <defs>
+    <pattern id="pins" width="6" height="6" patternUnits="userSpaceOnUse"><path d="M1 0v6" stroke-width="2"/></pattern>
+    <pattern id="ball" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".7" fill="currentColor" stroke="none"/></pattern>
+    <g id="traces" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 32h66l39 39h35M32 20h42l42 42h27M54 9h43l12 12h38l26 26M26 50h47l30 30h40M4 62h69l27 27h43M65 82h15l16 16h47M69 121h30l14-14h30M48 143h44l27-27h24M99 164l27-27h29l8-8M138 171l18-18h13l16-16v-8"/>
+      <g fill="currentColor"><circle cx="32" cy="20" r="2"/><circle cx="54" cy="9" r="2"/><circle cx="26" cy="50" r="2"/><circle cx="65" cy="82" r="2"/><circle cx="69" cy="121" r="2"/><circle cx="48" cy="143" r="2"/><circle cx="99" cy="164" r="2"/><circle cx="138" cy="171" r="2"/></g>
+    </g>
+  </defs>
+  <g opacity=".43"><use href="#traces"/><use href="#traces" transform="translate(370 180) rotate(180)"/></g>
+  <g transform="translate(185 90)">
+    <rect x="-58" y="-58" width="116" height="116" rx="8" fill="var(--layer)" stroke-opacity=".5"/>
+    <g fill="url(#pins)" stroke="none"><path d="M-39-55h78v110h-78z"/><path transform="rotate(90)" d="M-39-55h78v110h-78z"/></g>
+    <rect x="-46" y="-46" width="92" height="92" rx="4" fill="var(--base)"/>
+    <rect x="-40" y="-40" width="80" height="80" fill="url(#ball)" opacity=".55"/>
+    <path d="M-31-22l9-9h53v62h-62z" fill="var(--tint)"/>
+    <path d="M-16-10h26l6 6v14h-32zM-16 0h32M-7-10v20M7-10v20" stroke-width="1.5"/>
+  </g>
+</svg>
+</template>
+<dialog id="viewer" aria-labelledby="pictureTitle">
+  <div class="toolbar">
+    <button id="prevImage" class="action" aria-label="Previous image">‹</button>
+    <button id="nextImage" class="action" aria-label="Next image">›</button>
+    <strong id="pictureTitle"></strong>
+    <button id="locate" class="action">Open menu</button>
+    <button id="zoom" class="action">1 : 1</button>
+    <button id="closeImage" class="action" autofocus>Close</button>
+  </div>
+  <div id="canvas"><p role="status" id="pictureStatus"></p><img id="picture" alt="Original BIOS screenshot" hidden></div>
+  <div id="pictureInfo" class="meta"></div>
+</dialog>
+<script>/* SCRIPT */</script>
+</body>
+</html>

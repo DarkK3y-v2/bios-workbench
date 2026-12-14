@@ -1,16 +1,37 @@
-# BIOS Workbench
+<h1 align="center">BIOS Workbench</h1>
 
-**Plan BIOS changes in Windows, compare saved profiles, and take a checklist back to setup.**
+<p align="center"><strong>Browse your BIOS. Compare profiles. Plan your next changes.</strong></p>
+<p align="center">ASRock X870E Nova WiFi · Windows x64 · Local BIOS planning</p>
 
-Built for the **ASRock X870E Nova WiFi** · Windows x64 · 0.2.0-dev
-
-[Build and run](#build-and-run) · [First session](#first-session) · [Known limits](#known-limits) · [Deutsche Anleitung](docs/guide-de.md)
+<p align="center">
+  <a href="https://github.com/DarkK3y-v2/bios-workbench/releases/download/v0.2.0-dev/BIOS-Workbench-v0.2.0-dev-windows-x64.exe"><strong>Download for Windows</strong></a>
+  · <a href="https://github.com/DarkK3y-v2/bios-workbench/releases/tag/v0.2.0-dev">Release notes and SHA-256</a>
+  · <a href="docs/guide-de.md">Deutsche Anleitung</a>
+</p>
 
 ![Basic mode showing Fast Boot in the Boot menu with profile, default and planned values alongside setting help](docs/images/boot.jpg)
 
-BIOS Workbench reconstructs setup menus from firmware and cross-checks them against recorded BIOS screens. Browse the familiar tabs in **Basic**, or switch to **Expert** to inspect the evidence behind a setting. The app never flashes firmware or writes to NVRAM.
+Explore familiar BIOS tabs and review settings side by side before entering setup. The Workbench reconstructs menus from firmware and cross-checks them against recorded BIOS screens. BIOS **4.70** has the most complete menu reference.
 
-The top bar includes **Minimize**, **Maximize / Restore**, and **Close**. Drag the bar to move the window, or double-click it to toggle the maximized view.
+[Get started](#get-started) · [What you can do](#what-you-can-do) · [Build from source](#build-and-run) · [Known limits](#known-limits)
+
+## What you can do
+
+| Workflow | In the Workbench |
+| --- | --- |
+| **Browse in Basic** | Find settings in familiar BIOS menus and compare your saved configuration, firmware defaults and planned values. |
+| **Organize your plans** | Keep named plans and reference profiles, compare or merge selected changes, and restore earlier snapshots. |
+| **Apply changes manually** | Take an offline HTML checklist into setup, then check your changes against a fresh BIOS export. |
+| **Inspect in Expert** | Compare firmware versions and examine menu conditions, source evidence and unresolved parts of the reconstruction. |
+
+## Get started
+
+1. Download the [Windows x64 development preview](https://github.com/DarkK3y-v2/bios-workbench/releases/tag/v0.2.0-dev). Put the EXE in a writable folder and create an empty `Originals` folder next to it. Windows needs the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+2. Launch the app and open **Settings → BIOS version**. Import an [unmodified BIOS ZIP for the X870E Nova WiFi](https://pg.asrock.com/mb/amd/X870E%20Nova%20WiFi/bios.html). The app copies it into the local database for analysis.
+3. If you have a supported A25 profile, import it under **BIOS profile**, select it as **Configured**, and use **Main → Create plan from profile** to start with its values.
+4. Select an editable setting and press **F2** to change its Custom value. Use **Ctrl+Z** to undo and **Ctrl+Enter** to review. Save a Workbench plan as JSON or export an offline HTML checklist.
+
+The Workbench never flashes firmware or writes to NVRAM.
 
 ## Read the table
 
@@ -57,13 +78,7 @@ node --test src/workbench.test.js
 
 The second command requires Node.js and has no package dependencies. The full Rust suite additionally uses the project’s local reference firmware, exports and screenshots. Two separate ASRock network tests run only when explicitly selected.
 
-## First session
-
-1. Download an unmodified BIOS ZIP for the [X870E Nova WiFi from ASRock](https://pg.asrock.com/mb/amd/X870E%20Nova%20WiFi/bios.html). Version **4.70** has the most complete menu reference.
-2. On first launch, open the gear at the bottom left. Choose **Settings → BIOS version** and import the ZIP. This adds a local copy for analysis.
-3. If you have a matching A25 file, import it under **BIOS profile** and select it as **Configured**.
-4. Choose **Main → Create plan from profile**. Select an editable setting and press **F2** to change its Custom value. Use **Ctrl+Z** to undo.
-5. Press **Ctrl+Enter** to review your plan. Export an offline HTML checklist for use at the machine or save a Workbench plan as JSON.
+## Tailor the guidance to your system
 
 **Main** and **Settings → My system and my goal** show the processor, graphics adapters, and memory detected on the current Windows PC. Expand **Hardware details · Windows** for the reported motherboard, BIOS, processor topology and caches, memory devices and speed, and graphics memory and drivers. This is a local inventory taken at startup. Live utilization, clocks and temperatures are outside the inventory. Goal and cooling preferences are saved separately.
 
@@ -71,7 +86,7 @@ Choose **CPU cooling** to tailor the checks in Recommendations. The cooler model
 
 On the X870E Nova WiFi, **M2_5 occupancy** is an optional manual entry. Main shows the board-specific PCIE3 conflict when you mark that slot as occupied.
 
-### Compare profiles and keep a history
+## Compare profiles and keep a history
 
 ![Profiles view comparing three LED values across two saved profiles](docs/images/profiles.jpg)
 
@@ -89,7 +104,7 @@ After applying changes manually, use **Review plan → Verify against export**. 
 
 With a goal other than **Balanced**, the Recommendations list brings related settings to the top. All entries remain available, and search continues to prioritize the query.
 
-### Check what changed between firmware versions
+## Check what changed between firmware versions
 
 ![Expert mode comparing CSM conditions and form IDs in BIOS 4.20 and 4.70](docs/images/versions.jpg)
 

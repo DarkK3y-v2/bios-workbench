@@ -7,10 +7,24 @@
 <title>BIOS Workbench</title>
 <style>/* STYLE */</style>
 </head>
-<body>
+<body class="/* CAPTION */">
+<script type="application/json" id="historicalHelp470">/* HISTORICAL HELP */</script>
+<div class="top">
+<div class="titlebar">
+  <div class="captionTitle"><i class="chip" aria-hidden="true"></i>BIOS Workbench</div>
+  <div class="windowControls" role="group" aria-label="Window controls">
+    <button type="button" data-window="minimize" aria-label="Minimize" title="Minimize">−</button>
+    <button type="button" id="windowToggle" data-window="toggle" aria-label="Maximize" title="Maximize">□</button>
+    <button type="button" data-window="close" aria-label="Close" title="Close">×</button>
+  </div>
+</div>
 <header>
   <button id="openRail" aria-label="Page menu">☰</button>
   <div class="brand"><i class="chip"></i>BIOS <span>Workbench</span></div>
+  <div class="navHistory" role="group" aria-label="View history">
+    <button id="navBack" aria-label="Previous view" title="Previous view · Alt + Left" disabled>‹</button>
+    <button id="navForward" aria-label="Next view" title="Next view · Alt + Right" disabled>›</button>
+  </div>
   <nav id="tabs" aria-label="Workspace">
     <button data-tab="bios">BIOS</button>
     <button data-tab="profiles">Profiles</button>
@@ -27,6 +41,7 @@
     <option value="light">Light</option><option value="dark" selected>Dark</option><option value="oled">OLED</option>
   </select>
 </header>
+</div>
 <div id="loading" role="status">Analyzing firmware and profiles locally …</div>
 <main id="workspace" hidden>
   <nav id="boardtabs" aria-label="BIOS tabs" hidden></nav>
@@ -67,13 +82,27 @@
   </details>
   <details id="systemPrefs">
     <summary>My system and my goal</summary>
-    <p id="detected" class="note"></p>
-    <p class="note">Custom details for classifying recommendations. Stored locally only.</p>
+    <div id="detected" class="systemInventory" data-system-inventory></div>
+    <p class="note">Goal and cooling personalize the checks in Recommendations. BIOS settings are unaffected.</p>
     <label>Goal<select id="goal"><option value="balanced">Balanced</option><option value="gaming">Gaming</option><option value="quiet">Quiet</option><option value="speed">Performance</option><option value="stable">Stability</option><option value="eco">Efficiency</option></select></label>
-    <label>RAM modules<select id="modules"><option value="">Unknown</option><option>1</option><option>2</option><option>4</option></select></label>
-    <label>Memory kit<input id="ram" maxlength="80"></label>
-    <label>Cooling<input id="cooling" maxlength="80"></label>
-    <label>Graphics card<input id="gpu" maxlength="80"></label>
+    <label>CPU cooling<select id="cooling_type">
+      <option value="">Unknown</option><option value="compact_air">Stock / compact air cooler</option>
+      <option value="single_tower">Single-tower air cooler</option><option value="dual_tower">Dual-tower air cooler</option>
+      <option value="aio">AIO liquid cooler</option><option value="custom_liquid">Custom liquid loop</option><option value="other">Other</option>
+    </select></label>
+    <label id="radiatorField" hidden>Main radiator size<select id="radiator" disabled>
+      <option value="">Unknown / unspecified</option><option value="120">120 mm</option><option value="140">140 mm</option>
+      <option value="240">240 mm</option><option value="280">280 mm</option><option value="360">360 mm</option>
+      <option value="420">420 mm</option><option value="other">Other</option>
+    </select></label>
+    <label>Cooler model (optional)<input id="cooling_model" maxlength="80"></label>
+    <label>Cooling notes (optional)<input id="cooling" maxlength="80"></label>
+    <div id="boardSlots" hidden>
+      <label>M2_5 occupancy (manual)<select id="m2_5"><option value="">Unknown</option><option value="occupied">Occupied</option><option value="free">Free</option></select></label>
+      <p class="note">On this board, occupying M2_5 disables PCIE3.</p>
+      <div id="boardSource"></div>
+      <p class="note" role="status" id="boardSourceStatus"></p>
+    </div>
     <button class="action" id="saveSystem">Save locally</button>
     <span role="status" id="systemResult"></span>
   </details>
@@ -125,6 +154,7 @@
   </div>
   <div id="canvas"><p role="status" id="pictureStatus"></p><img id="picture" alt="Original BIOS screenshot" hidden></div>
   <div id="pictureInfo" class="meta"></div>
+  <details id="pictureHelp" class="access" hidden></details>
 </dialog>
 <script>/* SCRIPT */</script>
 </body>

@@ -10,6 +10,8 @@ Built for the **ASRock X870E Nova WiFi** · Windows x64 · 0.2.0-dev
 
 BIOS Workbench reconstructs setup menus from firmware and cross-checks them against recorded BIOS screens. Browse the familiar tabs in **Basic**, or switch to **Expert** to inspect the evidence behind a setting. The app never flashes firmware or writes to NVRAM.
 
+The top bar includes **Minimize**, **Maximize / Restore**, and **Close**. Drag the bar to move the window, or double-click it to toggle the maximized view.
+
 ## Read the table
 
 | Column | Where the value comes from |
@@ -18,7 +20,15 @@ BIOS Workbench reconstructs setup menus from firmware and cross-checks them agai
 | **Default** | The static default declared in the firmware setup data. |
 | **Custom** | Your plan, including values inherited from its own base profile. |
 
-Changing the reference leaves your plan intact. A dash means the value is unavailable. Windows can identify the board and BIOS version, but cannot provide a reliable live reading for every setting. **Auto** leaves the decision to firmware.
+The **Configured** picker remembers your reference for each firmware archive. Choose **No profile** to clear it. Changing the reference leaves your plan and its base intact. A dash means the value is unavailable. Windows can identify the board and BIOS version, but cannot provide a reliable live reading for every setting. **Auto** leaves the decision to firmware.
+
+The setting inspector puts the Custom value and plan action first. For settings with Workbench guidance, **Overview**, **Advice** and **Sources** keep the explanation, checks and evidence within easy reach. Named AMD reference links open in your default browser.
+
+BIOS 4.70 includes additional English explanations for selected menus, actions and fan-curve fields. These identify their firmware or historical image basis. The original help is shown separately where available. Hardware-specific advice depends on the available evidence.
+
+**Historical BIOS help** shows the captured help separately from firmware definitions and Workbench guidance. A reference transcription can be checked against its original image. **Copy setting report** prepares a report for the selected setting. It includes Configured, Default and Custom only when you opt in.
+
+Use the previous and next view buttons or **Alt+Left / Right** to return after a jump. The history restores the selected row, search, filters and scroll positions, including supported plan review and dependency dialogs. It survives profile refreshes and resets when the firmware archives change.
 
 ## Build and run
 
@@ -36,6 +46,17 @@ cargo build --release --locked --target-dir target/v0.2
 
 The empty `Originals` folder helps the app locate the project root. The repository includes a historical menu index. Supply your own firmware archive and optional profile to populate the views below.
 
+The x64 MSVC build includes the C runtime. To run the resulting EXE or restore a portable backup, the destination PC needs WebView2 Runtime.
+
+The public checkout includes the embedded menu data and icon resources needed to build. To run an offline smoke check without firmware or profiles, use:
+
+```powershell
+cargo test --release --locked --offline --target-dir target/v0.2 update::tests::rejects_wrong_checksums_and_incomplete_catalog
+node --test src/workbench.test.js
+```
+
+The second command requires Node.js and has no package dependencies. The full Rust suite additionally uses the project’s local reference firmware, exports and screenshots. Two separate ASRock network tests run only when explicitly selected.
+
 ## First session
 
 1. Download an unmodified BIOS ZIP for the [X870E Nova WiFi from ASRock](https://pg.asrock.com/mb/amd/X870E%20Nova%20WiFi/bios.html). Version **4.70** has the most complete menu reference.
@@ -44,11 +65,29 @@ The empty `Originals` folder helps the app locate the project root. The reposito
 4. Choose **Main → Create plan from profile**. Select an editable setting and press **F2** to change its Custom value. Use **Ctrl+Z** to undo.
 5. Press **Ctrl+Enter** to review your plan. Export an offline HTML checklist for use at the machine or save a Workbench plan as JSON.
 
+**Main** and **Settings → My system and my goal** show the processor, graphics adapters, and memory detected on the current Windows PC. Expand **Hardware details · Windows** for the reported motherboard, BIOS, processor topology and caches, memory devices and speed, and graphics memory and drivers. This is a local inventory taken at startup. Live utilization, clocks and temperatures are outside the inventory. Goal and cooling preferences are saved separately.
+
+Choose **CPU cooling** to tailor the checks in Recommendations. The cooler model and notes are optional. **Main radiator size** appears for AIOs and custom liquid loops. Existing cooling notes remain in **Cooling notes**. These preferences change the suggested measurements. Firmware values and plans remain unchanged.
+
+On the X870E Nova WiFi, **M2_5 occupancy** is an optional manual entry. Main shows the board-specific PCIE3 conflict when you mark that slot as occupied.
+
 ### Compare profiles and keep a history
 
 ![Profiles view comparing three LED values across two saved profiles](docs/images/profiles.jpg)
 
 Navigate differences by BIOS menu. Merge selected changes into a copy, save a stability note with a snapshot, or restore an earlier plan as a separate copy.
+
+In **Manage plans**, expand the change count below a plan to see its BIOS paths and values from base to Custom. Select a row to open the setting in the active plan.
+
+After applying changes manually, use **Review plan → Verify against export**. Import or select a same-version BIOS export to see which explicit changes match, differ, or cannot be verified. The file's date and origin matter. Image-only targets have no profile value to compare.
+
+**Save check to history** keeps the check time, source filename, checksum, totals and the exact plan snapshot. Review plan indicates when the saved check covers different plan values or a different base. Builds released before this feature may be unable to read a local plan file with saved checks.
+
+**Main → Last export check** shows the recorded export and whether the active plan has changed. **Review plan → Find unresolved causes** groups open rules by the input they need, with links to the affected BIOS settings.
+
+**Firmware coverage** on Main and under Sources lists the reconstructed forms, historical image checks, inferred paths and unresolved rows by BIOS tab.
+
+With a goal other than **Balanced**, the Recommendations list brings related settings to the top. All entries remain available, and search continues to prioritize the query.
 
 ### Check what changed between firmware versions
 
@@ -61,7 +100,7 @@ Here, **CSM** is marked as changed even though both versions declare **Disabled*
 - **Board and version coverage.** Firmware analysis has been checked against 3.25, 4.20, 4.60 and 4.70. A25 decoding is experimental and limited to supported layouts for 3.25 and 4.70. Review ambiguous migration matches manually.
 - **Menu visibility.** A firmware entry may be hidden on your hardware. Runtime callbacks, dynamic labels and menus such as ECO Mode remain partially reconstructed.
 - **Recommendations.** Under **Main → Recommendations**, explanations and trade-offs are editorial guidance. Hardware-specific guidance targets the X870E Nova WiFi with BIOS 4.70 and a Ryzen 9 9950X3D. Stability depends on your system.
-- **Update checks.** A manual or optional startup check contacts ASRock. If the live catalog is unavailable, the dated fallback cannot confirm that your firmware is current.
+- **Update checks.** A manual or optional startup check contacts ASRock. If the live catalog is unavailable, Main shows the last confirmed release date and offers a link to the board’s official BIOS page in your default browser. Sources identifies local archives whose manufacturer checksum has not been confirmed. To verify a matching local copy, enable the ASRock catalog and import the ZIP again.
 - **Native export.** Expert mode supports a narrow experiment with two specific 4.70 templates and three LED fields. **Do not load experimental A25 exports into your BIOS.** Hardware compatibility remains unverified.
 
 ## Local data and privacy

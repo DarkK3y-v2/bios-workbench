@@ -45,6 +45,7 @@ const reading = item => item.q ? book()?.readings[settingKey(item)] : undefined;
 const starred = item => item.q && book()?.favorites.includes(settingKey(item));
 const readTime = r => new Date(r.time*1000).toLocaleString("en-US");
 const editor = $("editor");
+editor.addEventListener("close",()=>resumeReload());
 const windowsMatches = fw => device.board==="X870E Nova WiFi" && device.version===fw.version;
 let pendingEdit;
 
@@ -93,8 +94,8 @@ function displayValue(q,value) {
   const labels=[...new Set(q.options.filter(o=>o.value===value && o.name).map(o=>o.name))];
   if (labels.length!==1) return value;
   const name=labels[0];
-  if (name.includes("%")) return name.split(/[- ]?%/)[0]+" · Code "+value;
-  return q.options.some(o=>o.name===name && o.value!==value)?name+" · "+value:name;
+  return dynamicOptionLabel(name,value) ??
+    (q.options.some(o=>o.name===name && o.value!==value)?name+" · "+value:name);
 }
 function defaultsOf(q) {
   return [...new Set(q.defaults.filter(([id])=>id===0).map(([,v])=>displayNumber(q,v)))];
@@ -145,7 +146,7 @@ function replay(direction) {
 }
 function rememberEdit(edit) {
   const {fw,action,direction,item,from,to}=edit;
-  if (["reading","favorite","reference","checkpoint"].includes(action)) return;
+  if (["reading","favorite","reference","checkpoint","verify"].includes(action)) return;
   if (action!=="plan" && action!=="eco") {histories.delete(fw);return;}
   if (from===to) return;
   const h=histories.get(fw) || {undo:[],redo:[]};
@@ -190,23 +191,75 @@ function planEntries(active) {
   return result.sort((a,b)=>rank(a)-rank(b));
 }
 
-function reviewPlan() {
+function samePlanValues(a,b) {
+  return a.base===b.base && a.eco===b.eco &&
+    Object.keys(a.values).length===Object.keys(b.values).length &&
+    Object.entries(a.values).every(([key,value])=>b.values[key]===value);
+}
+function verificationLabel(v) {
+  return "Matches "+count(v.matched)+" · Differs "+count(v.different)+" · Unverified "+count(v.unverified);
+}
+function lastExportCheck(active) {
+  if (!active) return;
+  const history=book()?.history || [];
+  let name=active.name,entry;
+  for (let i=history.length-1;i>=0;i--) {
+    const revision=history[i];
+    if (revision.action==="Plan deleted") {
+      if (revision.draft.name===name) break;
+      continue;
+    }
+    if (revision.action==="Renamed" && revision.draft.name===name && revision.target!==name) break;
+    if (revision.target!==name) continue;
+    if (revision.action==="Renamed") name=revision.draft.name;
+    // A different source and target otherwise marks the creation of a separate plan.
+    else if (revision.draft.name!==name) break;
+    else if (revision.verification) {entry=revision;break;}
+  }
+  if (!entry) return;
+  const current=samePlanValues(entry.draft,active);
+  const keys=new Set([...Object.keys(entry.draft.values),...Object.keys(active.values)]);
+  const changed=[...keys].filter(key=>entry.draft.values[key]!==active.values[key]).length+
+    Number(entry.draft.eco!==active.eco);
+  const changesSince=[changed?count(changed)+" edits changed":"",entry.draft.base!==active.base?"Base changed":""].filter(Boolean).join(" · ");
+  return {entry,current,status:current?verificationLabel(entry.verification):changesSince};
+}
+function reviewPlan({verifyExport=false,exportName="",exportDigest="",view}={}) {
   if (pendingEdit || !draft()) return;
   const active=draft(),base=basis(active),items=planEntries(active);
-  const {actions,open,error}=beginDialog("Review plan",active.name+" · BIOS "+version);
+  const {actions,open,error}=beginDialog(verifyExport?"Verify against export":"Review plan",active.name+" · BIOS "+version);
   const review=text("div",undefined,"review");
   const controls=text("div",undefined,"toolbar");
   const sources=[];
-  if (active.base) sources.push(["base","Base · "+(profileLabel(base) || "missing")]);
-  if (snapshot && snapshot.digest!==active.base) sources.push(["profile","Configured · "+profileLabel(snapshot)]);
-  sources.push(["default","Default"]);
-  const imports=db.profiles.filter(p=>p.version===version && p!==snapshot && p!==base);
-  for(const [index,p] of imports.entries()) sources.push(["import"+index,"Export · "+p.name]);
-  const source=select("Compare with",sources,sources[0][0],()=>{category="all";renderList();});
+  if (!verifyExport) {
+    if (active.base) sources.push(["base","Base · "+(profileLabel(base) || "missing")]);
+    if (snapshot && snapshot.digest!==active.base) sources.push(["profile","Configured · "+profileLabel(snapshot)]);
+    sources.push(["default","Default"]);
+  }
+  const imports=db.profiles.filter(p=>p.version===version && (verifyExport || (p!==snapshot && p!==base)));
+  if (verifyExport) sources.push(["","Select a BIOS export …"]);
+  for(const [index,p] of imports.entries()) sources.push(["import"+index,(verifyExport?"":"Export · ")+profileLabel(p)]);
+  const chosen=imports.findIndex(p=>p.name===exportName && (!exportDigest || p.digest===exportDigest));
+  const source=select(verifyExport?"BIOS export":"Compare with",sources,
+    view && sources.some(([key])=>key===view.source)?view.source:chosen>=0?"import"+chosen:sources[0][0],
+    ()=>{category="all";renderList();});
   const summary=text("div",undefined,"reviewFilters");
   const list=text("div",undefined,"reviewList");
   const checks=new Map(items.filter(i=>i.q).map(i=>[i,planRules(i,pathTo(i.page))]));
-  let category="all";
+  const record=button("Save check to history",()=>{
+    const p=selectedExport();
+    if (p) submitEdit("verify",p.name,undefined,p.digest);
+  },"action primary");
+  function selectedExport() {
+    return source.value.startsWith("import")?imports[Number(source.value.slice(6))]:undefined;
+  }
+  let category=view?.category ?? "all";
+  function restorePosition() {
+    if (!view) return;
+    list.querySelectorAll("button")[view.index]?.focus({preventScroll:true});
+    list.scrollTop=view.top;
+    editor.scrollTop=view.dialogTop;
+  }
   function reference(item,index) {
     if (!item.q) return;
     if(index) return checkedSample(item,index);
@@ -214,16 +267,26 @@ function reviewPlan() {
     if (defaults.length===1 && validValue(item.q,defaults[0])) return defaults[0];
   }
   function renderList() {
-    const selectedProfile=source.value==="base"?base:source.value==="profile"?snapshot:imports[Number(source.value.slice(6))];
+    const selectedProfile=source.value==="base"?base:source.value==="profile"?snapshot:
+      selectedExport();
     const index=source.value==="default"?null:profileIndex(selectedProfile);
     resultSource.textContent=selectedProfile?"Export · "+selectedProfile.name+(selectedProfile.digest===active.base?" · identical to Base":" · verify time and origin yourself"):"";
+    if (verifyExport && !selectedProfile) {
+      record.disabled=true;
+      summary.replaceChildren();
+      list.replaceChildren(note("Select or import a BIOS export for this firmware."));
+      return;
+    }
+    record.disabled=!selectedProfile || !changes(active);
     const rows=items.map(item=>{
       const before=reference(item,index),after=overridden(item,active);
       const sample=index?.get(item.q);
       return {item,before,after,sample,blocked:checks.get(item)?.blocked,state:before==null?"unknown":before===after?"same":"different"};
     });
     summary.replaceChildren();
-    for (const [key,label] of [["all","All"],["different","Different"],["same","Same"],["unknown","Unknown"],["blocked","Locked"]]) {
+    const filters=verifyExport?[["all","All"],["different","Differs"],["same","Matches"],["unknown","Unverified"]]:
+      [["all","All"],["different","Different"],["same","Same"],["unknown","Unknown"],["blocked","Locked"]];
+    for (const [key,label] of filters) {
       const n=key==="all"?rows.length:rows.filter(r=>key==="blocked"?r.blocked:r.state===key).length;
       const b=button(label+" "+count(n),()=>{category=key;renderList();});
       b.setAttribute("aria-pressed",String(key===category));
@@ -232,7 +295,7 @@ function reviewPlan() {
     }
     list.replaceChildren();
     const head=text("div",undefined,"reviewLine");
-    head.append(text("span","Setting"),text("span",source.selectedOptions[0].text.split(" · ")[0]),text("span","Custom"));
+    head.append(text("span","Setting"),text("span",verifyExport?"Export":source.selectedOptions[0].text.split(" · ")[0]),text("span","Custom"));
     list.append(head);
     let path;
     for (const {item,before,after,state,sample} of rows) {
@@ -242,13 +305,18 @@ function reviewPlan() {
         list.append(text("div",path,"reviewPath"));
       }
       const row=button("",()=>{
+        const previous={source:source.value,category,top:list.scrollTop,dialogTop:editor.scrollTop,
+          index:[...list.querySelectorAll("button")].indexOf(row),
+          format:review.querySelector(".exportCheck select")?.value};
         editor.close();
-        openPage(pathTo(item.page),item);
+        openPage(pathTo(item.page),item,()=>reviewPlan({verifyExport,exportName,exportDigest,view:previous}));
       },"reviewLine");
       const label=text("span",item.name);
       if(checks.get(item)?.blocked) label.append(text("span","Lock condition met","meta warn"));
-      if (!item.q) label.append(text("span","Plan target only · Image 110","meta"));
-      if(sample?.issue) label.append(text("span",sample.issue,"meta warn"));
+      if (!item.q) label.append(text("span",verifyExport?"Image-only goal · no profile field":"Plan target only · Image 110","meta"));
+      else if (sample?.issue) label.append(text("span",sample.issue,"meta warn"));
+      else if (verifyExport && state==="unknown") label.append(text("span","No mapped value in this export","meta warn"));
+      if (verifyExport && state!=="unknown") label.append(text("span",state==="same"?"Matches plan":"Differs from plan","meta"));
       row.append(label,text("span",sample?.issue?sampleLabel(item.q,sample):before==null?"Unknown":displayValue(item.q,before),state==="unknown"?"warn":""),
         text("strong",item.q?displayValue(item.q,after):after,state==="different"?"hi":""));
       row.title="To setting · "+item.name;
@@ -257,17 +325,40 @@ function reviewPlan() {
     if (!rows.length) list.append(note(active.base?"No own changes. The Plan uses the profile base.":"The Plan contains no values yet."));
     list.scrollTop=0;
   }
-  controls.append(text("span","Compare with"),source);
-  if(expert)controls.append(button("Dependencies …",()=>conditionReport(),"action"));
+  controls.append(text("span",verifyExport?"BIOS export":"Compare with"),source);
+  if(verifyExport) controls.append(button("Import BIOS export …",()=>{
+    const target={archive:menu.fw.archive,draft:active.name};
+    editor.close();
+    openSettings();
+    startImport("import-profile",target);
+  },"action"));
+  else controls.append(button("Check dependencies …",()=>{editor.close();conditionReport();},"action"));
   const missing=changes(active)-items.length;
   const blocked=[...checks.values()].filter(c=>c.blocked).length,unknown=[...checks.values()].filter(c=>c.unknown).length;
   const resultSource=note("");
+  const last=lastExportCheck(active);
+  if (last) review.append(text("p","Last saved check · "+readTime(last.entry)+
+    " · "+last.entry.verification.profile.name+" · "+last.status,last.current?"note":"note warn"));
   review.append(controls,resultSource,summary,list);
-  if (blocked || unknown) review.append(text("p",blocked+" Entries with lock condition · "+unknown+" with open rules. Details via the respective setting.","note warn"));
+  if (blocked || unknown) {
+    review.append(text("p",blocked+" entries with a lock condition · "+unknown+" with open rules.","note warn"));
+    if (!verifyExport && unknown) review.append(button("Find unresolved causes",()=>{
+      editor.close();conditionReport(undefined,"unknown");
+    },"action"));
+  }
   if (missing) review.append(text("p",count(missing)+" Entries without a clear line in the preview.","warn"));
+  if (verifyExport) {
+    review.append(note("This checks explicit plan changes against the selected file. Check when the export was created. Image-only targets have no profile value."));
+    editor.append(review);
+    actions.append(button("Back to review",()=>reviewPlan(),"action"),button("Close",()=>editor.close(),"action"),record);
+    renderList();
+    open(source);restorePosition();
+    return;
+  }
   review.append(note("Only your edits are shown. Unknown means there is no verified comparison value. Your plan base stays unchanged."));
   const check=text("div",undefined,"exportCheck");
-  const mode=select("File format",[["json","Workbench JSON"],["html","Checklist · HTML"],...(expert?[["a25","A25 · experimental"]]:[])],"json",verify);
+  const mode=select("File format",[["json","Workbench JSON"],["html","Checklist · HTML"],...(expert?[["a25","A25 · experimental"]]:[])],
+    view?.format || "json",verify);
   const result=text("span");
   result.setAttribute("role","status");
   const warning=note("");
@@ -294,9 +385,11 @@ function reviewPlan() {
   check.append(mode,result);
   review.append(check,warning);
   editor.append(review);
-  actions.append(button("Manage plans",managePlans,"action"),button("Close",()=>editor.close(),"action"),save);
+  actions.append(button("Verify against export",()=>reviewPlan({verifyExport:true}),"action"),
+    button("Manage plans",managePlans,"action"),button("Close",()=>editor.close(),"action"),save);
   renderList();
   open(source);
+  restorePosition();
   verify();
 }
 
@@ -593,7 +686,9 @@ function revisionDialog(){
     const line=text("details"),title=text("summary");
     title.append(text("strong",d.name),text("span",new Date(r.time*1000).toLocaleString("en-US")+" · "+r.action,"meta"));
     if(r.observation) title.append(text("span","Own note · "+r.observation,"meta"));
+    if(r.verification) title.append(text("span",verificationLabel(r.verification),"meta"));
     line.append(title);
+    if(r.verification) line.append(note("Export · "+r.verification.profile.name),text("code",r.verification.profile.digest));
     if(r.target!==d.name)line.append(note("Then active · "+r.target));
     const missing=d.base && !basis(d);
     line.append(note("State · "+changes(d)+(changes(d)===1?" own entry · ":" custom entries · ")+(missing?"Base missing":d.base?profileLabel(basis(d)):"Without profile base")));
@@ -628,9 +723,37 @@ function managePlans(create=false) {
   for (const d of book().drafts) {
     const row=button("",()=>submitEdit("select",d.name),"node"+(d===active?" current":""));
     const size=changes(d);
-    row.append(text("b",d.name+(d.base?" · "+(profileLabel(basis(d)) || "Base missing"):"")),text("em",count(size)+(size===1?" Change":" Changes")),text("span",d===active?"✓":"›"));
+    row.append(text("b",d.name+(d.base?" · "+(profileLabel(basis(d)) || "Base missing"):"")),text("span",d===active?"✓":"›"));
     row.disabled=d===active;
     list.append(row);
+    if (!size) {
+      list.append(text("p","No changes","meta draftChanges"));
+      continue;
+    }
+    const details=text("details",undefined,"draftChanges");
+    const summary=text("summary",count(size)+(size===1?" change":" changes"));
+    summary.setAttribute("aria-label",summary.textContent+" · "+d.name);
+    details.append(summary);
+    details.ontoggle=()=>{
+      if (!details.open || details.dataset.ready) return;
+      details.dataset.ready="1";
+      details.append(note("Plan base → Custom"));
+      if (d!==active) details.append(note("Settings open in the active plan · "+active.name));
+      const entries=planEntries(d);
+      for (const item of entries) {
+        const row=button("",()=>{
+          editor.close();
+          openPage(pathTo(item.page),item);
+        },"draftChange");
+        row.title="Open setting · "+item.name;
+        const base=item.q?displayValue(item.q,inherited(item,d)):"—";
+        const value=item.q?displayValue(item.q,overridden(item,d)):overridden(item,d);
+        row.append(text("small",item.path),pair(item.name,base+" → "+value));
+        details.append(row);
+      }
+      if (entries.length<size) details.append(note(count(size-entries.length)+" stored changes have no menu match."));
+    };
+    list.append(details);
   }
   editor.append(list,text("small","Active · "+active.name));
   const buttons=text("div",undefined,"toolbar");
@@ -716,6 +839,7 @@ function closeQuick(focus=false) {
   field.replaceWith(cell);
   bar.remove();
   if (focus) cell.focus({preventScroll:true});
+  queueMicrotask(resumeReload);
 }
 document.addEventListener("click",e=>{
   if (quickEdit && !quickEdit.bar.contains(e.target) && !quickEdit.field.contains(e.target)) closeQuick();
@@ -871,6 +995,48 @@ function editValue(item,manual=false,initial) {
 
 function valuePanel(panel,item) {
   const {q,store}=item, sample=samples.get(q), r=reading(item);
+  if (!expert) {
+    const box=text("div",undefined,"settingValues");
+    const defaults=defaultsOf(q), value=planned(item);
+    const canEdit=editable(q);
+    const action=text("div",undefined,"settingCustom");
+    const custom=text("div",undefined,"settingCustomValue");
+    const source=overridden(item)!=null?"Own change":value!=null?"From plan base":"No plan value";
+    custom.append(text("small","Custom"),text("strong",displayValue(q,value)),text("span",source,"meta"));
+    action.append(custom);
+    if (canEdit) action.append(button(value!=null?"Edit plan":"Plan value",()=>editValue(item),"action primary"));
+    const grid=text("div",undefined,"settingValuesGrid");
+    for (const [label,shown,origin] of [
+      ["Configured",sampleLabel(q,sample),snapshot?"Saved profile":"No profile"],
+      ["Default",defaultLabel(q),"Firmware"]
+    ]) {
+      const cell=text("div");
+      cell.append(text("small",label),text("strong",shown),text("span",origin,"meta"));
+      grid.append(cell);
+    }
+    box.append(action,grid);
+    if(value!=null && defaults.length===1 && validValue(q,defaults[0]))
+      box.append(note(value===defaults[0]?"Custom matches the firmware default.":"Custom differs from the firmware default."));
+    if(defaults.length===1 && defaultLabel(q)==="Auto")
+      box.append(note("Auto lets the firmware decide. The resulting value is unknown."));
+    if(sample?.issue) box.append(note(sample.issue+" · cannot use this profile value."));
+    panel.append(box);
+    if (!canEdit) {
+      panel.append(note(!book()?"Plan not readable. See sources.":q.kind==="Password"?"Passwords are not recorded.":"No verifiable value range."));
+    }
+    if (r || canEdit) {
+      const read=text("div",undefined,"readingSummary");
+      if (r) {
+        const recorded=text("div");
+        recorded.append(text("span","Own reading","meta"),text("strong",optionValue(q,r.value)),
+          text("span","Recorded on "+readTime(r)+" · no live query","meta"));
+        read.append(recorded);
+      }
+      if (canEdit) read.append(button(r?"Change reading":"Record reading",()=>editValue(item,true),"libraryLink"));
+      panel.append(read);
+    }
+    return;
+  }
   if (editable(q)) {
     const actions=text("div",undefined,"toolbar quick");
     actions.append(button(planned(item)!=null?"Edit plan":"Plan value",()=>editValue(item),"action primary"),
@@ -879,11 +1045,6 @@ function valuePanel(panel,item) {
   } else panel.append(note(!book()?"Plan not readable. See sources.":q.kind==="Password"?"Passwords are not recorded.":"No verifiable value range."));
   const box=text("div",undefined,"values");
   if (r) box.append(pair("Own reading",optionValue(q,r.value)),note("Recorded on "+readTime(r)+" · no live query"));
-  if(!expert){
-    if(r)panel.append(box);
-    if(sample?.issue)panel.append(note(sample.issue+" · cannot use this profile value."));
-    return;
-  }
   const groups=new Map();
   for (const o of item.row.observations || []) {
     if (!groups.has(o.text)) groups.set(o.text,[]);
@@ -917,6 +1078,7 @@ function editResult(msg) {
   const edit=pendingEdit;
   pendingEdit=undefined;
   if (msg.planError) {
+    if (edit?.action==="reference" && !editor.open && tab==="bios") showBoard(visible[current]);
     $("status").textContent=editor.open?"Operation cancelled":"Not saved · "+msg.planError;
     if (edit?.error?.isConnected) {
       edit.error.textContent=msg.planError;
@@ -936,7 +1098,10 @@ function editResult(msg) {
   closeQuick();
   if (edit) rememberEdit(edit);
   db.plans[msg.saved]=msg.values;
-  if(edit?.action==="reference" && menu?.fw.archive===msg.saved) rememberProfile(referenceProfile()?.name);
+  if(edit?.action==="reference") {
+    chosenProfiles.delete(msg.saved);
+    if(menu?.fw.archive===msg.saved) restoreProfile();
+  }
   if(edit?.action==="migrate" && firmware()?.archive===msg.saved){
     tab="bios";menu=indexedMenu(firmware());trail=rootRoute(menu.tabs.find(([,id])=>id!=null)?.[1]);showIfr=false;routeNotice="";restoreProfile();reset();reviewPlan();return;
   }
@@ -952,7 +1117,7 @@ function editResult(msg) {
     }
     const scroll=$("rows").scrollTop;
     showBoard(item);
-    if(edit?.action==="checkpoint") revisionDialog();
+    if(edit?.action==="checkpoint" || edit?.action==="verify") revisionDialog();
     if ((inline || edit?.direction) && item && visible[current]===item) {
       $("rows").scrollTop=scroll;
       selected.scrollIntoView({block:"nearest"});

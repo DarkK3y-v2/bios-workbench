@@ -124,13 +124,16 @@ fn catalog(html: &str) -> Result<Vec<(String, String)>> {
         let Some(digest) = digest else {
             return Err(format!("BIOS {version} without a unique ASRock checksum").into());
         };
-        if KNOWN.iter().any(|&(v, h)| v == version && h != digest) {
+        if KNOWN.iter().any(|&(v, h)| (v == version) != (h == digest)) {
             return Err("ASRock checksum contradicts local reference value".into());
         }
         versions.push((version.to_owned(), digest.to_owned()));
     }
-    if !versions.iter().any(|(v, _)| v == "4.70") {
-        return Err("ASRock catalog without verifiable reference 4.70".into());
+    if !versions
+        .iter()
+        .any(|(v, h)| KNOWN.contains(&(v.as_str(), h.as_str())))
+    {
+        return Err("ASRock catalog without a verified reference for this board".into());
     }
     versions.sort_by_key(|(v, _)| version_key(v));
     if versions.windows(2).any(|p| p[0].0 == p[1].0) {
@@ -167,11 +170,34 @@ pub(crate) fn database(root: &Path) -> Result<std::path::PathBuf> {
     }
     Ok(dir)
 }
+pub(crate) fn receipt_name(version: &str, digest: &str) -> String {
+    format!("{version}-{digest}.asrock")
+}
+pub(crate) fn recorded_checksum(db: &Path, version: &str, digest: &str) -> bool {
+    let path = db.join(receipt_name(version, digest));
+    fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        && crate::library::read(&path, 64).is_ok_and(|bytes| bytes == digest.as_bytes())
+}
 fn save(root: &Path, version: &str, digest: &str, bytes: &[u8]) -> Result<()> {
     let dir = database(root)?;
     let target = dir.join(format!("{version}-{digest}.zip"));
-    if target.exists() {
+    let existing = target.try_exists()?;
+    let known = KNOWN.iter().any(|&(v, h)| v == version && h == digest);
+    if existing
+        && (known
+            || recorded_checksum(&dir, version, digest)
+            || !fs::symlink_metadata(&target)?.is_file()
+            || crate::library::read(&target, firmware::LIMIT)? != bytes)
+    {
         return Err("Archive already exists".into());
+    }
+    if !known {
+        // The caller validated the manufacturer checksum. Write the receipt first so
+        // an interrupted copy cannot leave a newly imported archive without its evidence.
+        replace_local(&dir.join(receipt_name(version, digest)), digest.as_bytes())?;
+    }
+    if existing {
+        return Ok(());
     }
     let tmp = dir.join(format!("{digest}-{}.part", std::process::id()));
     let mut file = fs::File::create_new(&tmp)?;
@@ -220,7 +246,9 @@ pub fn import_archive(
     online: bool,
 ) -> Result<String> {
     let digest = firmware::hash(bytes);
-    if let Some(fw) = lib.firmware.iter().find(|f| f.archive == digest) {
+    if let Some(fw) = lib.firmware.iter().find(|f| f.archive == digest)
+        && !(online && lib.local_archives.contains(&digest))
+    {
         return Err(format!("BIOS {} already exists.", fw.version).into());
     }
     let version = if let Some((v, _)) = KNOWN.iter().find(|(_, d)| *d == digest) {
@@ -237,7 +265,11 @@ pub fn import_archive(
                 .into(),
         );
     };
-    if lib.firmware.iter().any(|f| f.version == version) {
+    if lib
+        .firmware
+        .iter()
+        .any(|f| f.version == version && f.archive != digest)
+    {
         return Err("This BIOS version already exists with a different checksum.".into());
     }
     firmware::analyze(bytes, &version, &digest)?;
@@ -268,7 +300,12 @@ fn offline_status(installed: Option<&str>, local: Option<&str>) -> String {
     let comparison = compare_release(installed, local, reference);
     let status = comparison
         .replace("Up to date", "Matches 4.70")
-        .replace("New version available", "Known newer release");
+        .replace("New version available", "Known newer release")
+        .replace("Latest stable BIOS", "Last confirmed stable BIOS")
+        .replace(
+            "newer than the catalog (",
+            "newer than the last confirmed release (",
+        );
     format!("Live check unavailable · ASRock as of 13 Dec 2026 · {status}")
 }
 
@@ -282,13 +319,13 @@ pub fn availability(installed: Option<&str>, local: Option<&str>) -> String {
 }
 
 pub fn check(root: &Path, current: &str) -> Result<String> {
-    let latest = version_key(current).ok_or("No local reference version")?;
+    let local = version_key(current).ok_or("No local reference version")?;
     let versions = match online_catalog() {
         Ok(v) => v,
         Err(e) => {
             let v = latest_notice()
                 .map_err(|why| format!("{e}. {why}. Local data remains available."))?;
-            if version_key(&v) <= Some(latest) {
+            if version_key(&v) <= Some(local) {
                 return Ok(format!(
                     "ASRock support list · {v}. {e}. Newer versions not verifiable."
                 ));
@@ -299,17 +336,26 @@ pub fn check(root: &Path, current: &str) -> Result<String> {
             vec![(v, digest.to_string())]
         }
     };
-    let newest = versions.last().ok_or("Empty catalog")?.0.clone();
+    apply_catalog(root, current, local, &versions)
+}
+
+fn apply_catalog(
+    root: &Path,
+    current: &str,
+    local: (u16, u16),
+    versions: &[(String, String)],
+) -> Result<String> {
+    let (newest, _) = versions.last().ok_or("Empty catalog")?;
     let mut added = Vec::new();
     for (v, digest) in versions {
-        if version_key(&v) <= Some(latest) {
+        if version_key(v) <= Some(local) {
             continue;
         }
-        let bytes = download(&v, &digest)?;
-        save(root, &v, &digest, &bytes)?;
-        added.push(v);
+        let bytes = download(v, digest)?;
+        save(root, v, digest, &bytes)?;
+        added.push(v.as_str());
     }
-    if version_key(&newest) < Some(latest) {
+    if version_key(newest) < Some(local) {
         Ok(format!(
             "Catalog ends at {newest}. Local BIOS archive {current} is newer."
         ))
@@ -324,9 +370,82 @@ pub fn check(root: &Path, current: &str) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
+    fn archive_provenance_survives_reload_and_backup() {
+        use std::io::Cursor;
+        use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+        let root = Path::new("target").join(format!("provenance-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let db = database(&root).unwrap();
+        let version = "9.99";
+        // A test ZIP with an unlisted version and unchanged ROM bytes.
+        let original =
+            fs::File::open("Originals/BIOS-Firmware/X870E Nova WiFi(4.70)ROM.zip").unwrap();
+        let mut original = ZipArchive::new(original).unwrap();
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(
+            format!("X870ENA{version}.ROM"),
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+        )
+        .unwrap();
+        std::io::copy(&mut original.by_index(0).unwrap(), &mut zip).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let digest = firmware::hash(&bytes);
+        fs::write(db.join(format!("{version}-{digest}.zip")), &bytes).unwrap();
+        let local = crate::library::load(&root);
+        assert!(local.warnings.is_empty());
+        assert!(local.local_archives.contains(&digest));
+        assert!(import_archive(&root, &local, &bytes, false).is_err());
+        fs::write(db.join(receipt_name("9.98", &digest)), &digest).unwrap();
+        assert!(!recorded_checksum(&db, version, &digest));
+        // Same persistence operation used after a successful catalog match.
+        save(&root, version, &digest, &bytes).unwrap();
+        let verified = crate::library::load(&root);
+        assert!(verified.warnings.is_empty());
+        assert!(verified.local_archives.is_empty());
+        let backup =
+            crate::library::portable(&root, &verified, &std::env::current_exe().unwrap()).unwrap();
+        let restored = root.join("restored");
+        ZipArchive::new(fs::File::open(root.join(backup)).unwrap())
+            .unwrap()
+            .extract(&restored)
+            .unwrap();
+        assert!(recorded_checksum(
+            &restored.join("Database"),
+            version,
+            &digest
+        ));
+        fs::write(db.join(receipt_name(version, &digest)), "wrong digest").unwrap();
+        assert!(crate::library::load(&root).local_archives.contains(&digest));
+        fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
     fn release_comparison() {
-        assert!(!offline_status(Some("4.70"), None).contains("Up to date"));
-        assert!(offline_status(Some("4.20"), None).contains("Known newer release"));
+        let cases = [
+            (Some("4.70"), None, "Matches 4.70 · Installed BIOS 4.70"),
+            (
+                Some("4.20"),
+                None,
+                "Known newer release · 4.70 · Installed BIOS 4.20",
+            ),
+            (None, Some("4.70"), "Matches 4.70 · Local archive 4.70"),
+            (
+                None,
+                None,
+                "Last confirmed stable BIOS 4.70 · installed version unknown",
+            ),
+            (
+                Some("4.80"),
+                None,
+                "Installed BIOS 4.80 is newer than the last confirmed release (4.70)",
+            ),
+        ];
+        for (installed, local, expected) in cases {
+            assert_eq!(
+                offline_status(installed, local),
+                format!("Live check unavailable · ASRock as of 13 Dec 2026 · {expected}")
+            );
+        }
         assert_eq!(
             compare_release(Some("4.70"), Some("4.20"), "4.70"),
             "Up to date · Installed BIOS 4.70"
@@ -348,6 +467,18 @@ mod tests {
             "f".repeat(64)
         );
         let both = format!("{next}{row}");
+        let older = row.replace("4.70", "4.20").replace(KNOWN[0].1, KNOWN[1].1);
+        assert_eq!(
+            catalog(&format!("{next}{older}"))
+                .unwrap()
+                .iter()
+                .map(|(v, _)| v.as_str())
+                .collect::<Vec<_>>(),
+            ["4.20", "4.80"]
+        );
+        assert!(catalog(&next).is_err());
+        assert!(catalog(&format!("{older}{}", row.replace("2284", "9984"))).is_err());
+        assert!(catalog(&format!("{older}{}", row.replace("4.70", "4.80"))).is_err());
         assert_eq!(catalog(&both).unwrap()[1].0, "4.80");
         assert_eq!(
             catalog(&both.replace("SHA-256", "[Beta] SHA-256"))
@@ -383,15 +514,62 @@ mod tests {
         assert_eq!(menu.tabs.iter().filter(|(_, id)| id.is_some()).count(), 8);
         assert_eq!(menu.pages.len(), 568);
         assert_eq!(menu.ifr_reach(), (394, 3571));
+        let firmware = &lib.firmware[0];
+        for variant in ["Rpl", "Phx", "Stx"] {
+            let store = format!("AodSetup{variant}");
+            let mut matching = firmware.modules.iter().enumerate().filter(|(_, module)| {
+                module
+                    .stores
+                    .iter()
+                    .any(|entry| entry.name.eq_ignore_ascii_case(&store))
+            });
+            let (module_index, module) = matching.next().expect(&store);
+            assert!(
+                matching.next().is_none(),
+                "{store} must identify one module"
+            );
+            let entry = module
+                .forms
+                .iter()
+                .position(|form| {
+                    ["Accept", "Decline"]
+                        .iter()
+                        .all(|label| form.links.iter().any(|link| link.name == *label))
+                })
+                .expect("AMD Overclocking entry with Accept and Decline");
+            assert!(
+                menu.pages
+                    .iter()
+                    .any(|page| page.module == module_index && page.form == entry)
+            );
+            println!(
+                "{store} · entry {:04X} · {} forms",
+                module.forms[entry].id,
+                module.forms.len()
+            );
+        }
         println!("4.60 · 568 forms, 8 tabs, 394 forms and 3571 questions reachable via IFR");
     }
 
     #[test]
-    #[ignore = "explicit public ASRock connectivity check"]
+    #[ignore = "explicit public ASRock catalog and archive check"]
     fn public_sources() {
+        let versions = online_catalog().expect("Verified board-specific ASRock catalog");
+        let reference = versions
+            .iter()
+            .rev()
+            .find(|(v, h)| KNOWN.contains(&(v.as_str(), h.as_str())))
+            .expect("At least one known release");
+        let (version, hash) = reference;
+        let current = "0.00";
         let root = Path::new("target").join(format!("bios-workbench-test-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        let result = check(&root, "4.60");
+        let result = apply_catalog(
+            &root,
+            current,
+            version_key(current).unwrap(),
+            std::slice::from_ref(reference),
+        );
         let files = fs::read_dir(root.join("Database"))
             .into_iter()
             .flatten()
@@ -411,7 +589,7 @@ mod tests {
             parsed
                 .firmware
                 .iter()
-                .any(|f| f.version == "4.70" && f.archive == KNOWN[0].1)
+                .any(|f| &f.version == version && &f.archive == hash)
         );
     }
 }

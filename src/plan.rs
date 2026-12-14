@@ -36,6 +36,8 @@ struct Reference {
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Revision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verification: Option<Verification>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     observation: String,
     time: u64,
@@ -44,6 +46,14 @@ struct Revision {
     draft: Draft,
     target: String,
     changes: usize,
+}
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Verification {
+    profile: Reference,
+    matched: usize,
+    different: usize,
+    unverified: usize,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +138,7 @@ enum Action {
     Reference,
     Recover,
     Checkpoint,
+    Verify,
     Migrate,
     Rename,
     Select,
@@ -230,12 +241,15 @@ pub fn load(root: &Path, fw: &Firmware) -> Result<Plan> {
                 || !valid_name(&r.target)
                 || !valid_name(&r.action)
                 || !valid_observation(&r.observation)
+                || r.verification.as_ref().is_some_and(|v| {
+                    !valid_reference(&v.profile)
+                        || v.matched
+                            .checked_add(v.different)
+                            .and_then(|n| n.checked_add(v.unverified))
+                            != Some(r.draft.values.len() + usize::from(r.draft.eco.is_some()))
+                })
         })
-        || plan.reference.as_ref().is_some_and(|r| {
-            r.name.is_empty()
-                || r.digest.len() != 64
-                || !r.digest.bytes().all(|c| c.is_ascii_hexdigit())
-        })
+        || plan.reference.as_ref().is_some_and(|r| !valid_reference(r))
     {
         return Err("Invalid reference or foreign history".into());
     }
@@ -271,6 +285,10 @@ pub fn load(root: &Path, fw: &Firmware) -> Result<Plan> {
     Ok(plan)
 }
 
+fn valid_reference(r: &Reference) -> bool {
+    !r.name.is_empty() && r.digest.len() == 64 && r.digest.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
 pub fn edit(root: &Path, lib: &mut Library, request: &str) -> Result<String> {
     let edit: Edit = serde_json::from_str(request)?;
     let fw = lib
@@ -289,6 +307,7 @@ pub fn edit(root: &Path, lib: &mut Library, request: &str) -> Result<String> {
     let mut observation = String::new();
     let reason = match action {
         Action::Checkpoint => "Manually saved",
+        Action::Verify => "Export checked",
         Action::Recover => "Restore",
         Action::Merge => "Plans merged",
         Action::Batch => "Multiple import",
@@ -303,7 +322,29 @@ pub fn edit(root: &Path, lib: &mut Library, request: &str) -> Result<String> {
         Action::New => "New plan",
         _ => "",
     };
+    let mut verification = None;
     match action {
+        Action::Verify => {
+            if plan.drafts[active].values.is_empty() && plan.drafts[active].eco.is_none() {
+                return Err("The plan has no changes to check.".into());
+            }
+            let p = lib
+                .profiles
+                .iter()
+                .find(|p| p.name == value && p.digest == key && p.version == fw.version)
+                .ok_or("Export is missing or belongs to a different firmware")?;
+            let path = root
+                .join(if p.imported {
+                    "Database/Profiles"
+                } else {
+                    "Originals/Profiles"
+                })
+                .join(&p.name);
+            if crate::firmware::hash(&library::read(&path, 0xf055)?) != p.digest {
+                return Err("Export changed. Please reload.".into());
+            }
+            verification = Some(verify_changes(fw, p, &plan.drafts[active])?);
+        }
         Action::Checkpoint => {
             if !valid_observation(&value) {
                 return Err("Note too long or contains control characters".into());
@@ -513,7 +554,15 @@ pub fn edit(root: &Path, lib: &mut Library, request: &str) -> Result<String> {
             }
         }
     }
-    commit(root, lib, edit.archive, plan, reason, observation)
+    commit(
+        root,
+        lib,
+        edit.archive,
+        plan,
+        reason,
+        observation,
+        verification,
+    )
 }
 
 fn commit(
@@ -523,6 +572,7 @@ fn commit(
     mut plan: Plan,
     reason: &str,
     observation: String,
+    verification: Option<Verification>,
 ) -> Result<String> {
     let fw = lib
         .firmware
@@ -535,7 +585,9 @@ fn commit(
     let previous = &lib.plans[&archive];
     let old = &previous.drafts[previous.active];
     let current = &plan.drafts[plan.active];
-    if !reason.is_empty() && (previous != &plan || reason == "Manually saved") {
+    if !reason.is_empty()
+        && (previous != &plan || reason == "Manually saved" || verification.is_some())
+    {
         let changes = old
             .values
             .iter()
@@ -548,6 +600,7 @@ fn commit(
                 .count()
             + usize::from(old.eco != current.eco);
         plan.history.push(Revision {
+            verification,
             observation,
             archive: archive.clone(),
             draft: old.clone(),
@@ -556,9 +609,9 @@ fn commit(
             target: current.name.clone(),
             changes,
         });
-        if plan.history.len() > 30 {
-            plan.history.remove(0);
-        }
+    }
+    if plan.history.len() > 30 {
+        plan.history.remove(0);
     }
     let history = std::mem::take(&mut plan.history);
     if serde_json::to_vec_pretty(&plan)?.len() > 2_000_000 {
@@ -672,6 +725,49 @@ fn base_profile<'a>(
     Ok(base)
 }
 
+fn profile_number(q: &Question, value: &str) -> Result<String> {
+    if q.signed {
+        let shift = 64 - q.width * 8;
+        Ok((((value.parse::<u64>()? << shift) as i64) >> shift).to_string())
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
+fn verify_changes(fw: &Firmware, p: &crate::profile::Profile, d: &Draft) -> Result<Verification> {
+    let mut samples = BTreeMap::new();
+    for v in &p.values {
+        let m = &fw.modules[v.module];
+        let q = &m.questions[v.question];
+        let key = format!("{}.{}", m.section, q.source);
+        if !d.values.contains_key(&key) {
+            continue;
+        }
+        let value = profile_number(q, &v.value)?;
+        samples
+            .entry(key)
+            .and_modify(|sample| *sample = None)
+            .or_insert_with(|| valid(q, &value).then_some(value));
+    }
+    let mut result = Verification {
+        profile: Reference {
+            name: p.name.clone(),
+            digest: p.digest.clone(),
+        },
+        matched: 0,
+        different: 0,
+        unverified: usize::from(d.eco.is_some()),
+    };
+    for (key, value) in &d.values {
+        match samples.get(key).and_then(Option::as_ref) {
+            Some(found) if found == value => result.matched += 1,
+            Some(_) => result.different += 1,
+            None => result.unverified += 1,
+        }
+    }
+    Ok(result)
+}
+
 fn resolved(
     fw: &Firmware,
     base: Option<&crate::profile::Profile>,
@@ -682,12 +778,7 @@ fn resolved(
         for v in &p.values {
             let m = &fw.modules[v.module];
             let q = &m.questions[v.question];
-            let value = if q.signed {
-                let shift = 64 - q.width * 8;
-                (((v.value.parse::<u64>()? << shift) as i64) >> shift).to_string()
-            } else {
-                v.value.clone()
-            };
+            let value = profile_number(q, &v.value)?;
             if valid(q, &value) {
                 let key = format!("{}.{}", m.section, q.source);
                 if fields.insert(key, value).is_some() {
@@ -784,7 +875,15 @@ pub fn restore(root: &Path, lib: &mut Library, path: &Path) -> Result<(String, S
     d.name = name.clone();
     plan.active = plan.drafts.len();
     plan.drafts.push(d);
-    commit(root, lib, b.archive, plan, "JSON imported", String::new())?;
+    commit(
+        root,
+        lib,
+        b.archive,
+        plan,
+        "JSON imported",
+        String::new(),
+        None,
+    )?;
     Ok((b.version, name))
 }
 
@@ -850,64 +949,18 @@ small{display:block;color:#556777}strong{color:#126761}
 </style>"#,
     );
     html.push_str(&format!("<h1>{} · BIOS {}</h1><p>Planned changes: {count} · Check each setting manually. Availability and compatibility are unknown. Checkmarks are temporary. Compare a fresh export in Review plan.</p><small>Archive {} · Base {}</small>",escape_html(&d.name),escape_html(&fw.version),escape_html(&fw.archive),escape_html(base.map_or("none",|p|p.name.as_str()))));
-    let mut paths = vec![None; board.pages.len()];
-    let mut queue = Vec::new();
-    for (rank, (name, id)) in board.tabs.iter().enumerate() {
-        if let Some(id) = *id
-            && paths[id].is_none()
-        {
-            paths[id] = Some((rank, name.clone()));
-            queue.push(id);
-        }
-    }
-    for observed in [true, false] {
-        let mut i = 0;
-        while i < queue.len() {
-            let id = queue[i];
-            i += 1;
-            let page = &board.pages[id];
-            let (rank, path) = paths[id].clone().unwrap();
-            let visit = |row: &crate::navigation::Row| {
-                if let Some(next) = row.target
-                    && paths[next].is_none()
-                {
-                    let dest = &board.pages[next];
-                    let module = &fw.modules[dest.module];
-                    let form = &module.forms[dest.form];
-                    // Mirror routeParts in menu.js, including the observed title on screen 85.
-                    let mut title =
-                        if dest.images.contains(&85) && form.name == "AMD Overclocking Option" {
-                            "AMD Overclocking".to_owned()
-                        } else if form.name.is_empty() {
-                            "Without form title".to_owned()
-                        } else {
-                            form.name.clone()
-                        };
-                    if dest.images.is_empty()
-                        && page.module != dest.module
-                        && let Some(suffix) = module.stores.iter().find_map(|s| {
-                            s.name
-                                .strip_prefix("AmdSetup")
-                                .or_else(|| s.name.strip_prefix("AodSetup"))
-                        })
-                        && !suffix.is_empty()
-                    {
-                        title.push_str(" · ");
-                        title.push_str(&suffix.to_uppercase());
-                    }
-                    paths[next] = Some((rank, format!("{path} › {title}")));
-                    queue.push(next);
-                }
-            };
-            if observed && !page.images.is_empty() {
-                page.order.iter().map(|&n| &page.rows[n]).for_each(visit)
-            } else {
-                page.rows.iter().for_each(visit)
-            }
-        }
-    }
-    queue.sort_by_key(|&id| paths[id].as_ref().unwrap().0);
-    queue.extend((0..paths.len()).filter(|&i| paths[i].is_none()));
+    let mut queue = board.ordered.clone();
+    queue.sort_by_key(|&id| {
+        board.pages[id]
+            .route
+            .first()
+            .and_then(|step| board.tabs.iter().position(|(_, tab)| *tab == Some(step.id)))
+            .unwrap_or(board.tabs.len())
+    });
+    queue.extend((0..board.pages.len()).filter(|id| {
+        let page = &board.pages[*id];
+        page.route.is_empty() && page.local_route.is_empty()
+    }));
     let mut remaining = d.values.clone();
     for id in queue {
         let page = &board.pages[id];
@@ -923,12 +976,7 @@ small{display:block;color:#556777}strong{color:#126761}
                 continue;
             };
             if !heading {
-                let path = paths[id]
-                    .as_ref()
-                    .map(|(_, p)| p.clone())
-                    .unwrap_or_else(|| {
-                        format!("Path open · {} › {}", m.name, m.forms[page.form].name)
-                    });
+                let path = page.parts.join(" › ");
                 html.push_str(&format!("<h2>{}</h2>", escape_html(&path)));
                 heading = true;
             }
@@ -948,7 +996,17 @@ small{display:block;color:#556777}strong{color:#126761}
         return Err("Incomplete menu mapping. Please use JSON.".into());
     }
     if let Some(eco) = &d.eco {
-        html.push_str(&format!("<h2>Advanced › AMD Overclocking › AMD Overclocking › ECO Mode · Image 110 · Planning goal only, no firmware field</h2><label><input type=checkbox><span>ECO Mode · {}</span></label>",escape_html(eco)));
+        let page = board
+            .pages
+            .iter()
+            .find(|page| {
+                page.rows.iter().any(|row| {
+                    matches!(&row.entry, Entry::Caption(name) if name == "ECO Mode")
+                        && row.observations.iter().any(|o| o.image == 110)
+                })
+            })
+            .ok_or("ECO Mode image reference missing")?;
+        html.push_str(&format!("<h2>{} · Image 110 · Planning goal only, no firmware field</h2><label><input type=checkbox><span>ECO Mode · {}</span></label>",escape_html(&page.parts.join(" › ")),escape_html(eco)));
     }
     html.push_str("</html>");
     Ok(html.into_bytes())
@@ -1051,8 +1109,78 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn verification_records_an_exact_plan_snapshot() {
+        let mut lib = library::load(Path::new("."));
+        let fw = lib.firmware.iter().find(|f| f.version == "4.70").unwrap();
+        let archive = fw.archive.clone();
+        let profile = lib
+            .profiles
+            .iter()
+            .find(|p| p.name == "userdefault1x-4.70")
+            .unwrap();
+        let root = Path::new("target").join(format!("verification-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let sources = root.join("Originals/Profiles");
+        fs::create_dir_all(&sources).unwrap();
+        let source = sources.join(&profile.name);
+        fs::copy(Path::new("Originals/Profiles").join(&profile.name), &source).unwrap();
+        let db = root.join("Database");
+        fs::create_dir(&db).unwrap();
+        let planfile = db.join(filename(fw));
+        let key = |id| {
+            let m = &fw.modules[0];
+            let q = m
+                .questions
+                .iter()
+                .find(|q| q.id == id && q.form == 0x2ae5)
+                .unwrap();
+            format!("{}.{}", m.section, q.source)
+        };
+        let green = key(0xda);
+        let mut plan = Plan::default();
+        plan.drafts[0].values =
+            BTreeMap::from([(green.clone(), "100".into()), (key(0xdd), "85".into())]);
+        plan.drafts[0].eco = Some("105 W".into());
+        fs::write(&planfile, serde_json::to_vec(&plan).unwrap()).unwrap();
+        lib.plans.insert(archive.clone(), plan);
+        let mut request = json!({"archive":archive,"draft":"My plan","action":"verify","key":profile.digest,"value":profile.name});
+        let previous = fs::read(&planfile).unwrap();
+        let digest = request["key"].clone();
+        request["key"] = json!("invalid");
+        assert!(edit(&root, &mut lib, &request.to_string()).is_err());
+        assert_eq!(fs::read(&planfile).unwrap(), previous);
+        request["key"] = digest;
+        edit(&root, &mut lib, &request.to_string()).unwrap();
+        let change =
+            json!({"archive":archive,"draft":"My plan","action":"plan","key":green,"value":"101"});
+        edit(&root, &mut lib, &change.to_string()).unwrap();
+        let p = load(
+            &root,
+            lib.firmware.iter().find(|f| f.archive == archive).unwrap(),
+        )
+        .unwrap();
+        let r = &p.history[0];
+        let verified = r.verification.as_ref().unwrap();
+        assert_eq!(
+            (verified.matched, verified.different, verified.unverified),
+            (1, 1, 1)
+        );
+        assert_eq!(r.draft.values[&green], "100");
+        assert_eq!(p.drafts[0].values[&green], "101");
+        let previous = fs::read(&planfile).unwrap();
+        fs::write(&source, b"changed").unwrap();
+        assert!(edit(&root, &mut lib, &request.to_string()).is_err());
+        assert_eq!(fs::read(&planfile).unwrap(), previous);
+        fs::remove_file(source).unwrap();
+        fs::remove_file(planfile).unwrap();
+        for dir in [sources, root.join("Originals"), db, root] {
+            fs::remove_dir(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn exact_profile_roundtrip() {
-        let lib = library::load(Path::new("."));
+        let mut lib = library::load(Path::new("."));
         let fw = lib.firmware.iter().find(|f| f.version == "4.70").unwrap();
         let base = lib
             .profiles
@@ -1078,6 +1206,34 @@ mod tests {
         for (id, v) in [(0xda, "100"), (0xdc, "128"), (0xdd, "150")] {
             d.values.insert(key(id), v.into());
         }
+        let archive = fw.archive.clone();
+        lib.plans.insert(
+            archive.clone(),
+            Plan {
+                drafts: vec![d.clone()],
+                ..Plan::default()
+            },
+        );
+        let request = json!({"archive":archive,"draft":"RGB","format":"a25"});
+        let root = Path::new("target").join(format!("a25-preview-test-{}", std::process::id()));
+        let sources = root.join("Originals/Profiles");
+        let database = root.join("Database");
+        fs::create_dir_all(&sources).unwrap();
+        fs::create_dir(&database).unwrap();
+        let source = sources.join(&base.name);
+        fs::copy(Path::new("Originals/Profiles").join(&base.name), &source).unwrap();
+        let file = database.join(filename(fw));
+        fs::write(&file, serde_json::to_vec(&lib.plans[&archive]).unwrap()).unwrap();
+        assert_eq!(
+            preview(&root, &lib, &request.to_string()).unwrap(),
+            "A25 copy successfully read back from memory."
+        );
+        assert_eq!(fs::read_dir(&database).unwrap().count(), 1);
+        fs::remove_file(source).unwrap();
+        fs::remove_file(file).unwrap();
+        for dir in [sources, root.join("Originals"), database, root] {
+            fs::remove_dir(dir).unwrap();
+        }
         let result = || native_profile(Path::new("."), fw, base, &d);
         assert_eq!(
             result().unwrap(),
@@ -1088,6 +1244,27 @@ mod tests {
             .iter()
             .find(|p| p.name == "userdefault1x-4.70")
             .unwrap();
+        for (profile, expected) in [(base, (0, 3, 0)), (reverse, (3, 0, 0))] {
+            let verified = verify_changes(fw, profile, &d).unwrap();
+            assert_eq!(
+                (verified.matched, verified.different, verified.unverified),
+                expected
+            );
+            assert_eq!(verified.profile.digest, profile.digest);
+        }
+        let checklist = String::from_utf8(checklist(&lib, fw, &d, Some(base)).unwrap()).unwrap();
+        assert!(checklist.contains("<h2>Tool › ASR USB LED test form</h2>"));
+        assert_eq!(checklist.matches("<input type=checkbox>").count(), 3);
+        for (title, old, planned) in [
+            ("Green", "128", "100"),
+            ("Speed", "51", "128"),
+            ("Brightness", "85", "150"),
+        ] {
+            let (_, row) = checklist.split_once(&format!("<b>{title}</b>")).unwrap();
+            let (row, _) = row.split_once("</label>").unwrap();
+            assert!(row.contains(&format!("Base {old} ·")));
+            assert!(row.contains(&format!("<strong>{planned}</strong>")));
+        }
         let mut copy = d.clone();
         copy.base = Some(reverse.digest.clone());
         copy.origin = Some(reverse.name.clone());
@@ -1410,5 +1587,53 @@ mod tests {
         fs::remove_file(root.join("Database").join(format!("plan-{archive}.json"))).unwrap();
         fs::remove_dir(root.join("Database")).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn checklist_uses_canonical_paths_for_setup_category_and_eco_mode() {
+        let lib = library::load(Path::new("."));
+        let fw = lib.firmware.iter().find(|fw| fw.version == "4.70").unwrap();
+        let board = &lib.menus["4.70"];
+        let (page, key, raw) = board
+            .ordered
+            .iter()
+            .find_map(|&id| {
+                let page = &board.pages[id];
+                if !page
+                    .parts
+                    .iter()
+                    .any(|part| part == "Advanced · Setup category")
+                {
+                    return None;
+                }
+                let m = &fw.modules[page.module];
+                page.rows.iter().find_map(|row| {
+                    let crate::navigation::Entry::Question(index) = row.entry else {
+                        return None;
+                    };
+                    let q = &m.questions[index];
+                    let (_, value) = q.defaults.iter().find(|(_, value)| valid(q, value))?;
+                    Some((page, format!("{}.{}", m.section, q.source), value.clone()))
+                })
+            })
+            .expect("4.70 contains an editable setting below Advanced · Setup category");
+        assert_eq!(page.parts[0], "Advanced");
+        let draft = Draft {
+            name: "Category".into(),
+            origin: None,
+            base: None,
+            eco: Some("105 W".into()),
+            values: BTreeMap::from([(key, raw)]),
+        };
+        let html = String::from_utf8(checklist(&lib, fw, &draft, None).unwrap()).unwrap();
+        assert!(html.contains(&format!(
+            "<h2>{}</h2>",
+            escape_html(&page.parts.join(" › "))
+        )));
+        assert!(
+            html.contains(
+                "<h2>Advanced › AMD Overclocking › AMD Overclocking › ECO Mode · Image 110"
+            )
+        );
+        assert!(html.contains("<span>ECO Mode · 105 W</span>"));
     }
 }

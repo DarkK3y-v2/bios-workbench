@@ -41,6 +41,13 @@ pub struct Board {
     pub tabs: Vec<(String, Option<usize>)>,
     pub pages: Vec<Page>,
     pub files: Vec<String>,
+    pub ordered: Vec<usize>,
+}
+#[derive(Clone, Copy, Serialize)]
+pub struct Step {
+    pub id: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    via: Option<usize>,
 }
 #[derive(Serialize)]
 pub struct Page {
@@ -49,6 +56,12 @@ pub struct Page {
     pub rows: Vec<Row>,
     pub images: Vec<usize>,
     pub order: Vec<usize>,
+    pub route: Vec<Step>,
+    pub local_route: Vec<Step>,
+    pub parts: Vec<String>,
+    title: String,
+    variant_suffix: String,
+    category: bool,
 }
 #[derive(Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -113,6 +126,13 @@ fn unique<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
     let first = items.next()?;
     items.next().is_none().then_some(first)
 }
+fn variant(module: &Module) -> Option<&str> {
+    module
+        .stores
+        .iter()
+        .map(|s| s.name.as_str())
+        .find(|name| name.starts_with("AmdSetup") || name.starts_with("AodSetup"))
+}
 
 impl Board {
     // Measure reconstruction independently of captions and the screenshot order.
@@ -146,6 +166,12 @@ impl Board {
                     rows: vec![],
                     images: vec![],
                     order: vec![],
+                    route: vec![],
+                    local_route: vec![],
+                    parts: vec![],
+                    title: String::new(),
+                    variant_suffix: String::new(),
+                    category: false,
                 });
             }
         }
@@ -153,6 +179,7 @@ impl Board {
             tabs: vec![],
             pages,
             files: vec![],
+            ordered: vec![],
         };
         for i in 0..board.pages.len() {
             let page = &board.pages[i];
@@ -198,7 +225,182 @@ impl Board {
                 board.overlay(modules, screen);
             }
         }
+        board.map_paths(modules);
         board
+    }
+
+    fn map_paths(&mut self, modules: &[Module]) {
+        let mut ordered = Vec::new();
+        for (_, id) in &self.tabs {
+            let Some(id) = *id else { continue };
+            if self.pages[id].route.is_empty() {
+                self.pages[id].route.push(Step { id, via: None });
+                ordered.push(id);
+            }
+            let root = &self.pages[id];
+            let name = &modules[root.module].forms[root.form].name;
+            let categories: Vec<_> = root
+                .rows
+                .iter()
+                .filter_map(|row| {
+                    let target = row.target?;
+                    let dest = &self.pages[target];
+                    let form = &modules[dest.module].forms[dest.form];
+                    (dest.module == root.module
+                        && form.name == *name
+                        && dest.rows.iter().any(|row| {
+                            matches!(row.entry, Entry::Link(i)
+                        if row.target == Some(id) && form.links[i].name == *name)
+                        }))
+                    .then_some(target)
+                })
+                .collect();
+            for category in categories {
+                self.pages[category].category = true;
+            }
+        }
+        self.follow_paths(&mut ordered, true, None);
+        self.follow_paths(&mut ordered, false, None);
+
+        let incoming: std::collections::BTreeSet<_> = self
+            .pages
+            .iter()
+            .flat_map(|page| {
+                page.rows.iter().filter_map(|row| {
+                    matches!(row.entry, Entry::Link(_) | Entry::Question(_))
+                        .then_some(row.target)
+                        .flatten()
+                })
+            })
+            .collect();
+        for (mi, m) in modules.iter().enumerate() {
+            if !variant(m).is_some_and(|s| s.starts_with("AodSetup")) {
+                continue;
+            }
+            let members = || {
+                self.pages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.module == mi)
+            };
+            if members().any(|(_, p)| !p.route.is_empty()) {
+                continue;
+            }
+            if let Some((id, p)) = unique(members().filter(|(id, _)| !incoming.contains(id)))
+                && m.forms[p.form].name == "AMD Overclocking Option"
+            {
+                self.pages[id].local_route.push(Step { id, via: None });
+                let mut local = vec![id];
+                self.follow_paths(&mut local, false, Some(mi));
+                ordered.extend(local);
+            }
+        }
+        self.ordered = ordered;
+        for page in &mut self.pages {
+            let module = &modules[page.module];
+            let name = &module.forms[page.form].name;
+            page.title = if page.images.contains(&85) && name == "AMD Overclocking Option" {
+                "AMD Overclocking".into()
+            } else if page.category {
+                format!("{name} · Setup category")
+            } else if name.is_empty() {
+                "Without form title".into()
+            } else {
+                name.clone()
+            };
+            if !page.category
+                && page.images.is_empty()
+                && let Some(s) = variant(module)
+            {
+                page.variant_suffix = format!(" · {}", s[8..].to_uppercase());
+            }
+        }
+        for id in 0..self.pages.len() {
+            let page = &self.pages[id];
+            let mut parts = Vec::new();
+            if page.route.is_empty() {
+                parts.push("No menu path".into());
+            }
+            let route = if page.route.is_empty() {
+                &page.local_route
+            } else {
+                &page.route
+            };
+            if route.is_empty() {
+                let m = &modules[page.module];
+                parts.push(match variant(m) {
+                    Some(s) if s.starts_with("AodSetup") => {
+                        format!("AMD OC · {}", s[8..].to_uppercase())
+                    }
+                    Some(s) => format!("AMD CBS · {}", &s[8..]),
+                    None if m.name.is_empty() => "FormSet".into(),
+                    None => m.name.clone(),
+                });
+                parts.push(page.title.clone());
+            }
+            let mut parent = None;
+            for step in route {
+                let step = &self.pages[step.id];
+                let suffix = if parent == Some(step.module) {
+                    ""
+                } else {
+                    &step.variant_suffix
+                };
+                parts.push(format!("{}{suffix}", step.title));
+                parent = Some(step.module);
+            }
+            self.pages[id].parts = parts;
+        }
+    }
+
+    // Visit observed links first, then the remaining IFR links in their original order.
+    fn follow_paths(&mut self, queue: &mut Vec<usize>, observed: bool, local: Option<usize>) {
+        let mut next = 0;
+        while let Some(&id) = queue.get(next) {
+            next += 1;
+            let page = &self.pages[id];
+            let targets: Vec<_> = if observed && !page.images.is_empty() {
+                page.order
+                    .iter()
+                    .filter_map(|&i| Some((i, page.rows[i].target?)))
+                    .collect()
+            } else {
+                page.rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| {
+                        matches!(row.entry, Entry::Link(_) | Entry::Question(_))
+                            .then_some((i, row.target?))
+                    })
+                    .collect()
+            };
+            for (via, target) in targets {
+                let path = if let Some(module) = local {
+                    if self.pages[target].module != module
+                        || !self.pages[target].local_route.is_empty()
+                    {
+                        continue;
+                    }
+                    &self.pages[id].local_route
+                } else {
+                    if !self.pages[target].route.is_empty() {
+                        continue;
+                    }
+                    &self.pages[id].route
+                };
+                let mut path = path.clone();
+                path.push(Step {
+                    id: target,
+                    via: Some(via),
+                });
+                if local.is_some() {
+                    self.pages[target].local_route = path;
+                } else {
+                    self.pages[target].route = path;
+                }
+                queue.push(target);
+            }
+        }
     }
 
     fn find(&self, modules: &[Module], mi: usize, id: u16) -> Option<usize> {

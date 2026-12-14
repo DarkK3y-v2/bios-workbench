@@ -3,6 +3,10 @@
 !/.gitignore
 !/Cargo.toml
 !/Cargo.lock
+!/build.rs
+!/.cargo/
+/.cargo/*
+!/.cargo/config.toml
 !/AGENTS.md
 !/README.md
 !/PROJECT.md
@@ -14,6 +18,10 @@
 !/src/*.css
 !/src/index.html
 !/src/screens-4.70.json
+!/src/historical-help-4.70.json
+!/src/workbench.ico
+!/src/workbench.rc
+!/src/workbench.res
 
 !/docs/
 /docs/*

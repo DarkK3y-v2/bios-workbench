@@ -4,12 +4,25 @@ const $ = id => document.getElementById(id);
 const send = message => window.chrome.webview.postMessage(message);
 const hex = n => "0x" + n.toString(16).toUpperCase().padStart(4, "0");
 const count = n => n.toLocaleString("en-US");
+const asrockBoardSpec="https://pg.asrock.com/mb/AMD/X870E%20Nova%20WiFi/index.asp#Specification";
 const text = (tag, content, cls = "") => {
   const node = document.createElement(tag);
   node.className = cls;
   if (content !== undefined) node.textContent = content;
   return node;
 };
+function sourceLink(label, url) {
+  const link = text("a",label);
+  link.href = url;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.setAttribute("aria-label",label+" (opens in browser)");
+  link.onclick = event => {
+    event.preventDefault();
+    if (event.isTrusted) send("source:"+link.href);
+  };
+  return link;
+}
 const symbols={
   gear:"M10 2h4l.6 2.3 1.6.7 2.1-1.2 2.9 2.9L20 8.8l.7 1.6L23 11v2l-2.3.6-.7 1.6 1.2 2.1-2.9 2.9-2.1-1.2-1.6.7L14 22h-4l-.6-2.3-1.6-.7-2.1 1.2-2.9-2.9L4 15.2l-.7-1.6L1 13v-2l2.3-.6L4 8.8 2.8 6.7l2.9-2.9L7.8 5l1.6-.7zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0",
   plan:"M5 5h9M5 11h6M5 17h4M13 18l1-4 6-6 3 3-6 6z",
@@ -36,6 +49,15 @@ function button(label, fn, cls) {
   const node = text("button", label, cls);
   node.onclick = fn;
   return node;
+}
+function scrollRowIntoView(scroller,row) {
+  if (!row) return;
+  const box=scroller.getBoundingClientRect(),item=row.getBoundingClientRect();
+  const padding=parseFloat(getComputedStyle(scroller).scrollPaddingTop) || 0;
+  const top=box.top+scroller.clientTop+padding;
+  const bottom=box.top+scroller.clientTop+scroller.clientHeight;
+  if (item.top<top) scroller.scrollTop+=item.top-top;
+  else if (item.bottom>bottom) scroller.scrollTop+=item.bottom-bottom;
 }
 function select(label, entries, value, fn) {
   const node = text("select");
@@ -69,6 +91,9 @@ const firmware = () => db.firmware.find(f => f.version === version);
 const profile = name => db.profiles.find(p => p.name === name);
 const formLabel = form => form?.name || "Without form title";
 const label = q => q.name || "Question " + hex(q.id);
+// The highlighted suffix formats a runtime reading.
+const withoutRuntimeReading = title => title.replace(/\[1;37;m.*?\[;;m/g,"").trim() || title;
+const comparisonLabel = q => withoutRuntimeReading(label(q)).replace(/#%d$/,"#…");
 const variants = m => m.stores.find(s => /^(AmdSetup|AodSetup)/.test(s.name))?.name;
 const moduleLabel = m => [m.name || "FormSet", variants(m)].filter(Boolean).join(" · ");
 function shortLabel(m) {
@@ -83,30 +108,37 @@ function suppressed(q) {
     return literal && ((literal[1] === literal[2]) === (literal[3] === "=="));
   });
 }
+const dynamicOptionLabel = (name,value) => name.includes("%d") ?
+  [name.split(/[- ]?%d/)[0], "Code "+value].filter(Boolean).join(" · ") : null;
 function optionValue(q, value) {
   if (value == null) return "—";
   value=displayNumber(q,value);
   if (q.kind==="Checkbox" && ["0","1"].includes(value)) return value==="1"?"On · 1":"Off · 0";
   const names = [...new Set(q.options.filter(o => o.value === value && o.name).map(o => o.name))];
-  return names.length === 1 ? names[0] + "  ·  " + value : value;
+  return names.length === 1 ? dynamicOptionLabel(names[0],value) ?? names[0] + "  ·  " + value : value;
 }
 function standard(q) {
   const values = [...new Set(q.defaults.filter(([id]) => id === 0).map(([,v]) => v))];
   return values.map(v => optionValue(q, v)).join(" / ") || "—";
 }
+const questionRows = new WeakMap();
 function flatten(fw) {
   if (!fw) return [];
-  return fw.modules.flatMap((m, mi) => {
+  if (!questionRows.has(fw)) questionRows.set(fw,fw.modules.flatMap((m, mi) => {
     const forms = new Map(m.forms.map(f => [f.id, f]));
     const stores = new Map(m.stores.map(s => [s.id, s]));
+    const moduleVariant = variants(m);
+    const moduleTitle = [m.name || "FormSet",moduleVariant].filter(Boolean).join(" · ");
     return m.questions.map((q, qi) => {
       const form = forms.get(q.form), store = stores.get(q.store);
-      const path = moduleLabel(m) + "  ›  " + formLabel(form);
-      const key = JSON.stringify([m.guid, variants(m), form?.name, q.name, q.kind, store?.guid, store?.name]);
-      const haystack = [q.name, q.help, path, hex(q.id), hex(q.offset), store?.name, ...q.options.map(o => o.name)].join(" ").toLowerCase();
+      const path = moduleTitle + "  ›  " + formLabel(form);
+      const key = JSON.stringify([m.guid, moduleVariant, form?.name, q.name, q.kind, store?.guid, store?.name]);
+      const haystack = [q.name, comparisonLabel(q), q.help, path, hex(q.id), hex(q.offset), store?.name, ...q.options.map(o => o.name)].join(" ").toLowerCase();
       return {fw,m,mi,qi,q,form,store,path,key,haystack};
     });
-  });
+  }));
+  // The comparison and profile views add their own state to each row.
+  return questionRows.get(fw).map(item=>({...item}));
 }
 function uniqueIndex(list) {
   const index = new Map();
@@ -162,10 +194,10 @@ function profileRows() {
     return item;
   });
 }
-function reset() {
+function reset(focusItem) {
   search = ""; scope=[]; moduleIndex = formId = null;
   filter = tab === "diff" ? "Changes" : "";
-  render();
+  render(focusItem);
 }
 function menuEntry(title, total, active, fn, sub = false) {
   const node = button("", fn, "node" + (sub ? " child" : "") + (active ? " current" : ""));
@@ -185,6 +217,7 @@ function locateQuestion(item) {
   item.haystack+=" "+item.path.toLowerCase();
 }
 function jumpToSetting(item) {
+  rememberNavigation();
   version=item.fw.version;
   const {page}=item.bio;
   menu=indexedMenu(item.fw);
@@ -194,9 +227,83 @@ function jumpToSetting(item) {
   trail=pathTo(page);
   routeNotice="";
   showIfr=!page.normal.includes(item.bio);
-  reset();
-  refreshMenu(item.bio);
+  reset(item.bio);
 }
+const viewBack=[],viewForward=[];
+const scrollAreas=["rows","rail","inspector"];
+function captureNavigation(reopen) {
+  const workspace=$("workspace");
+  const query=$("query");
+  const inspector=$("inspector");
+  return {
+    tab,version,before,profileName,previousName,moduleIndex,formId,filter,search,scope,
+    menu,trail,showIfr,variant,routeNotice,snapshot,expert,item:visible[current],reopen,
+    rendered:$("rows").querySelectorAll(".row").length,
+    searchSelection:query && document.activeElement===query?[query.selectionStart,query.selectionEnd]:null,
+    detailSections:[...inspector.querySelectorAll("details")].map(node=>node.open),
+    detailTab:[...inspector.querySelectorAll(".settingViews button")].findIndex(node=>node.getAttribute("aria-pressed")==="true"),
+    side:workspace.classList.contains("withDetails")?"withDetails":
+      workspace.classList.contains("withRail")?"withRail":"",
+    offsets:scrollAreas.map(id=>[$(id).scrollLeft,$(id).scrollTop])
+  };
+}
+function pushNavigation(stack,view) {
+  stack.push(view);
+  if (stack.length>50) stack.shift();
+}
+function syncNavigation() {
+  $("navBack").disabled=!viewBack.length;
+  $("navForward").disabled=!viewForward.length;
+}
+function rememberNavigation(reopen) {
+  if (!db) return;
+  pushNavigation(viewBack,captureNavigation(reopen));
+  viewForward.length=0;
+  syncNavigation();
+}
+function traverseNavigation(direction) {
+  if (editor.open || $("preferences").open || $("viewer").open || pendingEdit) return;
+  const [from,to]=direction<0?[viewBack,viewForward]:[viewForward,viewBack];
+  const saved=from.pop();
+  if (!saved) return;
+  pushNavigation(to,captureNavigation());
+  ({tab,version,before,profileName,previousName,moduleIndex,formId,filter,search,scope,
+    menu,trail,showIfr,variant,routeNotice,expert}=saved);
+  if (menu) chooseSnapshot(profile(saved.snapshot?.name)?.digest===saved.snapshot?.digest
+    ? saved.snapshot?.name : undefined);
+  render();
+  restoreView(saved);
+  saved.reopen?.();
+  syncNavigation();
+}
+function restoreView(saved) {
+  const rows=$("rows");
+  const exact=visible.indexOf(saved.item);
+  const index=exact>=0 || !saved.item?.q ? exact :
+    visible.findIndex(item=>item.fw===saved.item.fw && item.q===saved.item.q);
+  let loaded=rows.querySelectorAll(".row").length;
+  while (loaded && loaded<Math.min(Math.max(saved.rendered,index+1),visible.length)) {
+    appendRows();
+    const next=rows.querySelectorAll(".row").length;
+    if (loaded===next) break;
+    loaded=next;
+  }
+  if (index>=0) activate(index);
+  const inspector=$("inspector");
+  inspector.querySelectorAll(".settingViews button")[saved.detailTab]?.click();
+  inspector.querySelectorAll("details").forEach((node,i)=>{
+    if (i<saved.detailSections.length) node.open=saved.detailSections[i];
+  });
+  if (saved.side) showPanel(saved.side);
+  if(saved.searchSelection && $("query")) {
+    const query=$("query");
+    query.focus({preventScroll:true});
+    query.setSelectionRange(...saved.searchSelection);
+  } else selected?.focus({preventScroll:true});
+  scrollAreas.forEach((id,i)=>{$(id).scrollLeft=saved.offsets[i][0];$(id).scrollTop=saved.offsets[i][1];});
+}
+$("navBack").onclick=()=>traverseNavigation(-1);
+$("navForward").onclick=()=>traverseNavigation(1);
 function comparisonTree(results) {
   const tree=$("tree"), tabs=$("boardtabs");
   tree.replaceChildren(text("small","Matches by BIOS menu"));
@@ -384,6 +491,7 @@ function comparisonEmpty(reason) {
     const fw=db.firmware.find(f=>f.version===v);
     const id=fw && db.menus[v].tabs.find(([name])=>name===scope[0])?.[1];
     if (id!=null) bar.append(button("Open in BIOS",()=>{
+      rememberNavigation();
       version=v;menu=indexedMenu(fw);trail=rootRoute(id);showIfr=false;routeNotice="";
       if (tab==="profiles") rememberProfile(profileName);else restoreProfile();
       tab="bios";reset();
@@ -447,7 +555,8 @@ function appendRows() {
     const row = button("",()=>activate(i),"row");
     row.dataset.index = i;
     const left = text("span");
-    left.append(text("strong",label(q)));
+    const name=tab==="diff"?comparisonLabel(q):label(q);
+    left.append(text("strong",name));
     if (expert && q.conditions.length) {
       const marker=text("span",suppressed(q)?"◆":"◇","marker");
       marker.title=suppressed(q)?"Statically Hidden":"Conditional Display";
@@ -459,7 +568,7 @@ function appendRows() {
     const cls = item.state === "Changed" || item.state === "Here only" ? "hi" :
       ["Ambiguous","One-sided","Review"].includes(item.state) ? "warn" : item.state === "Previous only" ? "removed" : "";
     row.append(left,...values.map(v=>text("span",v,cls)));
-    row.title = [label(q),item.path,values.join(" → ")].join("\n");
+    row.title = [name,item.path,values.join(" → ")].join("\n");
     fragment.append(row);
   }
   rows.append(fragment);
@@ -475,12 +584,12 @@ function showPath(item) {
     for(const node of $("tree").querySelectorAll(".leaf")) {
       const current=Number(node.dataset.leaf)===item.index;
       node.setAttribute("aria-current",String(current));
-      if(current && (item.index>0 || trail.length>1)) node.scrollIntoView({block:"nearest"});
+      if(current && (item.index>0 || trail.length>1)) scrollRowIntoView($("rail"),node);
     }
   }
   if(tab!=="bios" && !comparing()) return;
   const path=tab==="bios" && !listing() ? routeName(menu.pages,trail) : item.path;
-  const name=tab==="bios"?item.name:item.bio?.name || label(item.q);
+  const name=tab==="diff"?comparisonLabel(item.q):tab==="bios"?item.name:item.bio?.name || label(item.q);
   box.append(text("span",path+"  ›  "),text("strong",name));
   box.title=path+" › "+name;
   box.scrollTop=box.scrollHeight;
@@ -496,9 +605,14 @@ function activate(index) {
   const detail = $("inspector");
   detail.scrollTop = 0;
   if (tab === "bios") return menuDetail(item);
-  detail.replaceChildren(text("small",expert || tab==="browse" ? item.q.kind+"  ·  "+hex(item.q.id) : item.state),text("h2",label(item.q)),note(item.path));
+  const name=tab==="diff"?comparisonLabel(item.q):label(item.q);
+  detail.replaceChildren(text("small",expert || tab==="browse" ? item.q.kind+"  ·  "+hex(item.q.id) : item.state),text("h2",name),note(item.path));
+  if(tab==="diff" && name!==label(item.q))
+    detail.append(note("This label contains a firmware runtime format."),pair("Firmware label",item.q.name));
   if (item.bio) {
     detail.append(button("Open in BIOS "+item.fw.version+"  ›",()=>jumpToSetting(item),"node hi"));
+    appendHistoricalHelp(detail,item.bio);
+    detail.append(button("Copy setting report …",()=>settingReport(item.bio),"libraryLink"));
     if (assumedEntry(item.bio.page.route,indexedMenu(item.fw)))
       detail.append(note("Entry via AMD Overclocking assumed."));
   }
@@ -581,6 +695,7 @@ function directConditions(panel,{m,fw},entry) {
 function detailFields(item,panel=$("inspector")) {
   const {q,m,store,fw} = item;
   const basic=group(panel,"BIOS "+fw.version+" · Firmware");
+  appendUnnamedFieldNote(basic,item);
   if (q.help && tab!=="bios") basic.append(text("p",q.help));
   basic.append(pair("Standard",standard(q),"hi"));
   for (const [id,value] of q.defaults) if (id!==0) basic.append(pair(id===1?"Manufacturing":"Class "+hex(id),optionValue(q,value)));
@@ -607,7 +722,7 @@ function profileLabel(p) {
   const title=profileTitle(p);
   if (!p || !p.details.alias) return title;
   return db.profiles.some(other=>other!==p && profileTitle(other).toLowerCase()===title.toLowerCase())
-    ? title+" · "+p.name : title;
+    ? p.name+" · "+title : title;
 }
 function profileLibrary() {
   const {actions,open,error}=beginDialog("Profile Library","Personal · "+db.profiles.length+" Exports");
@@ -641,8 +756,9 @@ function profileLibrary() {
     if (menu!==next || tab!=="bios") {
       menu=next;trail=rootRoute(menu.tabs.find(([,id])=>id!=null)?.[1]);
       showIfr=false;routeNotice="";tab="bios";
-      rememberProfile(active.name);reset();
-    } else selectProfile(active.name);
+      restoreProfile();reset();
+    }
+    selectProfile(active.name);
   },"action");
   const links=text("div",undefined,"toolbar");
   links.append(use,comparison);
@@ -773,14 +889,18 @@ function sources(){
   const box=text("input");box.type="checkbox";box.checked=automatic;
   box.onchange=()=>{box.disabled=true;send(box.checked?"auto-on":"auto-off");};
   const check=text("label",undefined,"check");check.append(box,"Check for new versions on startup");
-  const controls=group(rows,"Local database",button("Import BIOS or profile …",openSettings,"action"),action,check,
+  const controls=group(rows,"Local database",button("Import BIOS or profile …",openSettings,"action"));
+  if(expert) controls.append(action,check,
     note("Fetching from ASRock over HTTPS. New stable versions are analyzed locally after SHA-256 verification. Profiles remain on this PC."));
+  if(!db.firmware.length) controls.append(note("Import a BIOS ZIP for the ASRock X870E Nova WiFi to get started."));
   if (message) controls.append(text("p",message,/failed|unavailable|suspended|newer than/i.test(message)?"warn":"hi"));
   if (db.warnings.length) group(rows,"Notes",...db.warnings.map(w=>text("p",w,"warn")));
   if (fw) {
+    rows.append(firmwareCoverage(indexedMenu(fw)));
     group(rows,"BIOS "+fw.version,pair("FormSets",fw.modules.length),
       pair("Forms",count(fw.modules.reduce((n,m)=>n+m.forms.length,0))),
       pair("Questions",count(fw.modules.reduce((n,m)=>n+m.questions.length,0))),
+      pair("Archive source",db.local_archives.includes(fw.archive)?"Local copy · manufacturer checksum unconfirmed":"ASRock checksum verified"),
       note("SHA-256 · ZIP"),text("code",fw.archive),note("SHA-256 · ROM"),text("code",fw.rom));
     const modules=group(rows,"FormSets · Locations in the extracted section");
     for(const m of fw.modules) modules.append(pair(hex(m.package),moduleLabel(m)));
@@ -795,7 +915,7 @@ function sources(){
 function updateStatus(){
   $("status").textContent=db.warnings.length && expert ? db.warnings.length+" Notes · Open sources" : message || "Local database";
 }
-function render(){
+function render(focusItem){
   if(!db) return;
   closeQuick();
   syncSettings();
@@ -812,7 +932,7 @@ function render(){
   $("setup").replaceChildren();
   $("openRail").hidden=$("setup").hidden=tab!=="bios";
   $("boardtabs").hidden=tab!=="bios" && !comparing();
-  if (tab==="bios") return showBoard();
+  if (tab==="bios") return showBoard(focusItem);
   if(tab==="diff" && !db.firmware.some(f=>f.version===before)) before=db.firmware.find(f=>f.version!==version)?.version || version;
   entries=tab==="profiles"?profileRows():tab==="diff"?compare():tab==="browse"?flatten(firmware()):[];
   if (comparing()) for (const item of entries) {
@@ -845,7 +965,9 @@ function syncRelease(){
   if(!check) return;
   check.disabled=checking || importing || backingUp;
   check.textContent=checking?"Checking…":"Check for updates";
-  $("releaseState").classList.toggle("warn",!checking && availability.startsWith("Live check unavailable"));
+  const offline = !checking && availability.startsWith("Live check unavailable");
+  $("releaseState").classList.toggle("warn",offline);
+  $("releaseFallback").hidden = !offline;
   $("releaseState").textContent=checking?"Contacting ASRock…":availability || "Check for a newer stable BIOS";
 }
 function checkRelease(){
@@ -871,11 +993,102 @@ function syncSettings(){
   $("updateResult").classList.toggle("warn",availability.startsWith("Live check unavailable"));
   syncRelease();
 }
-let hardware={goal:"balanced",modules:"",ram:"",gpu:"",cooling:"",compact:false};
-const systemFields=["goal","modules","ram","cooling","gpu"];
+const defaultHardware={goal:"balanced",modules:"",ram:"",gpu:"",cooling:"",cooling_type:"",cooling_model:"",radiator:"",m2_5:"",compact:false};
+let hardware={...defaultHardware};
+const systemFields=["goal","cooling_type","radiator","cooling_model","cooling"];
+const liquidCooling=kind=>kind==="aio" || kind==="custom_liquid";
+function syncCoolingFields(){
+  const liquid=liquidCooling($("cooling_type").value);
+  $("radiatorField").hidden=$("radiator").disabled=!liquid;
+}
+$("cooling_type").onchange=syncCoolingFields;
+let inventory=null;
+const numberReported=n=>Number.isSafeInteger(n) && n>0;
+const reportedSum=(rows,key)=>rows.length && rows.every(r=>numberReported(r[key])) ?
+  rows.reduce((total,row)=>total+row[key],0) : 0;
+const bytesText=(n,unit="GiB")=>numberReported(n)?
+  (n/(unit==="MiB"?1048576:1073741824)).toLocaleString("en-US",{maximumFractionDigits:2})+" "+unit:"—";
+const detectedModules=()=>inventory?.memory?.filter(m=>numberReported(m.Capacity)) || [];
+function detectedAdapters() {
+  const groups=new Map();
+  for (const g of inventory?.gpu || []) {
+    if (!g.name) continue;
+    const key=JSON.stringify([g.name,g.dedicated,g.shared,g.driver]);
+    const group=groups.get(key);
+    if(group) group.reported++;
+    else groups.set(key,{...g,reported:1});
+  }
+  return [...groups.values()];
+}
+function systemInventoryCard() {
+  const card=text("section",undefined,"systemInventory systemCard");
+  card.setAttribute("data-system-inventory","");
+  fillSystemInventory(card);
+  if (device?.board==="X870E Nova WiFi" && hardware.m2_5==="occupied") {
+    card.append(text("p","M2_5 occupied · manual entry. ASRock specifies that PCIE3 is disabled.","note warn"));
+  }
+  return card;
+}
+function fillSystemInventory(card) {
+  const cpu=inventory?.cpu || [], memory=detectedModules(), gpu=detectedAdapters();
+  const cores=reportedSum(cpu,"NumberOfCores"), threads=reportedSum(cpu,"NumberOfLogicalProcessors");
+  const installed=reportedSum(memory,"Capacity"), usable=(inventory?.usableKiB || 0)*1024;
+  const slots=reportedSum(inventory?.arrays || [],"MemoryDevices");
+  const rates=memory.map(m=>m.ConfiguredClockSpeed);
+  const rate=rates.length && rates.every(n=>numberReported(n) && n!==65535)?
+    [...new Set(rates)].join(" / ")+" MT/s · SMBIOS":"—";
+  const cpuNames=[...new Set(cpu.map(c=>c.Name?.trim()).filter(Boolean))].join(" / ");
+  const graphics=gpu.reduce((main,g)=>(g.dedicated||0)>(main?.dedicated||0)?g:main,gpu[0]);
+  const totals=text("div",undefined,"systemTotals");
+  for (const [label,value,extra] of [
+    ["CPU",cpuNames || device?.cpu,cores && threads?cores+" cores · "+threads+" logical processors":""],
+    ["Graphics",graphics?.name,gpu.length>1?"+ "+(gpu.length-1)+" more":""],
+    ["Memory",installed?bytesText(installed):usable?bytesText(usable)+" usable":"",rate==="—"?"":rate]
+  ]) {
+    const tile=text("div");
+    tile.append(text("small",label),text("strong",value || (inventory?"Not reported":"Detecting…")));
+    if(extra) tile.append(text("span",extra,"meta"));
+    totals.append(tile);
+  }
+  const details=text("details",undefined,"systemDetails");
+  details.append(text("summary","Hardware details · Windows"),
+    pair("Motherboard",device?.board || "—"),pair("Reported BIOS",device?.version || "—"));
+  if(cpu.length) {
+    const clocks=[...new Set(cpu.map(c=>c.MaxClockSpeed).filter(numberReported))];
+    details.append(pair("CPU",cpuNames || device?.cpu || "—"),pair("Processor packages",count(cpu.length)),
+      pair("Cores / logical processors",(cores || "—")+" / "+(threads || "—")),
+      pair("Reported max clock",clocks.length?clocks.join(" / ")+" MHz":"—"),
+      pair("L2 / L3 cache",bytesText(reportedSum(cpu,"L2CacheSize")*1024,"MiB")+" / "+bytesText(reportedSum(cpu,"L3CacheSize")*1024,"MiB")));
+    const vt=cpu.map(c=>c.VirtualizationFirmwareEnabled);
+    if(vt.every(v=>v===vt[0] && typeof v==="boolean"))
+      details.append(pair("Virtualization · Windows",vt[0]?"Enabled":"Disabled"));
+  }
+  details.append(pair("Installed / usable RAM",bytesText(installed)+" / "+bytesText(usable)),
+    pair("Memory devices / reported slots",(memory.length || "—")+" / "+(slots || "—")),
+    pair("Configured memory speed",rate));
+  const types={24:"DDR3",26:"DDR4",27:"LPDDR",28:"LPDDR2",29:"LPDDR3",30:"LPDDR4",34:"DDR5",35:"LPDDR5"};
+  const forms={8:"DIMM",12:"SO-DIMM"};
+  for (const [i,m] of memory.entries()) {
+    const part=[bytesText(m.Capacity),types[m.SMBIOSMemoryType],forms[m.FormFactor],m.Manufacturer?.trim(),m.PartNumber?.trim()]
+      .filter(s=>s && s.toLowerCase()!=="unknown");
+    details.append(pair("Memory device "+(i+1),part.join(" · ")));
+  }
+  for (const [i,g] of gpu.entries()) {
+    details.append(pair("Graphics adapter "+(i+1),g.name));
+    if(g.reported>1) details.append(note("Windows reports "+g.reported+" adapters with these same details."));
+    if(numberReported(g.dedicated)) details.append(pair("Dedicated video memory",bytesText(g.dedicated)));
+    if(numberReported(g.shared)) details.append(pair("Shared system memory limit",bytesText(g.shared)));
+    if(g.driver) details.append(pair("Driver",g.driver));
+  }
+  if(!gpu.length && inventory) details.append(note("Windows did not report graphics adapter details."));
+  details.open=card.querySelector("details")?.open || false;
+  card.replaceChildren(totals,details);
+}
 $("saveSystem").onclick=()=>{
   const data={...hardware};
   for(const key of systemFields) data[key]=$(key).value.trim();
+  if (!$("boardSlots").hidden) data.m2_5=$("m2_5").value;
+  if(!liquidCooling(data.cooling_type)) data.radiator=$("radiator").value="";
   saveHardware(data,"systemResult");
 };
 $("compact").onchange=()=>saveHardware({...hardware,compact:$("compact").checked},"compactResult");
@@ -889,9 +1102,14 @@ function saveHardware(data,id){
 function openSettings(){
   $("compact").checked=hardware.compact;
   $("compactResult").textContent="";
-  $("detected").textContent="Windows · "+[device.board,device.cpu,device.version].filter(Boolean).join(" · ");
+  fillSystemInventory($("detected"));
   $("systemResult").textContent="";
   for(const key of systemFields) $(key).value=hardware[key];
+  $("boardSlots").hidden=device?.board!=="X870E Nova WiFi";
+  $("m2_5").value=hardware.m2_5;
+  $("boardSourceStatus").textContent="";
+  $("boardSource").replaceChildren(sourceLink("ASRock board specification",asrockBoardSpec));
+  syncCoolingFields();
   syncSettings();
   $("preferences").showModal();
 }
@@ -899,20 +1117,35 @@ function saveAppearance(){
   syncSettings();
   if (db) send("appearance:"+$("theme").value+":"+(expert?"expert":"standard"));
 }
-function startImport(command){
+let importVerification;
+function startImport(command,verification){
+  importVerification=verification;
   importing=true;
   $("importResult").replaceChildren(text("span","Select file · Verification runs after selection …"));
   syncSettings();
   send(command);
 }
 function importResult(msg){
+  const verification=importVerification;
+  importVerification=undefined;
   importing=false;
   syncSettings();
   const result=$("importResult");
   result.replaceChildren();
-  if(msg.importCancelled) return;
+  const canVerify=verification && menu?.fw.archive===verification.archive && draft()?.name===verification.draft;
+  function verifyButton(p) {
+    result.append(button(p?"Verify against plan":"Choose an existing export",()=>{
+      $("preferences").close();
+      reviewPlan({verifyExport:true,exportName:p?.name});
+    },"action"));
+  }
+  if(msg.importCancelled) {
+    if(canVerify) verifyButton();
+    return;
+  }
   if(msg.importError) {
     result.append(text("span",msg.importError,"warn"));
+    if(canVerify) verifyButton();
     return;
   }
   const {name,version:v,plan}=msg.imported;
@@ -922,13 +1155,24 @@ function importResult(msg){
     result.append(text("span","File copied but not loaded. Please check the notes under Sources.","warn"));
     return;
   }
-  result.append(text("strong",plan?plan+" · BIOS "+v+" activated as new Plan":(p?p.name+" · ":"")+"BIOS "+v+" importiert","hi"),
+  result.append(text("strong",plan?plan+" · BIOS "+v+" activated as new plan":(p?p.name+" · ":"")+"BIOS "+v+" imported","hi"));
+  if(p && canVerify && fw.archive===verification.archive){
+    verifyButton(p);
+    return;
+  }
+  if (verification) {
+    result.append(note("This export belongs to a different firmware or the active plan has changed."));
+    if (canVerify) verifyButton();
+    return;
+  }
+  result.append(
     button(plan?"Review plan":p?"Open as Configured":"Open BIOS",()=>{
       $("preferences").close();
       version=v;menu=indexedMenu(fw);
-      if (p) rememberProfile(p.name);else restoreProfile();
+      restoreProfile();
       trail=rootRoute(menu.tabs.find(([,id])=>id!=null)?.[1]);
       showIfr=false;routeNotice="";tab="bios";reset();
+      if(p) selectProfile(p.name);
       if(plan) reviewPlan();
     },"action"));
 }
@@ -958,15 +1202,32 @@ function setMode(mode){
   expert=mode;
   saveAppearance();
   if (!db) return;
-  if(!expert && db.firmware.length){showIfr=false;variant="";tab="bios";trail=rootRoute(menu?.tabs.find(([,id])=>id!=null)?.[1]);routeNotice="";reset();return;}
+  if (!expert && firmware() && tab!=="profiles") {
+    const board=indexedMenu(firmware()),row=visible[current];
+    const item=tab==="bios"?row:tab==="sources"?undefined:board.byQuestion.get(row?.q);
+    const fromExpert=tab!=="bios" || expertFilter(filter);
+    const route=menu===board?basicRoute(board,trail):[];
+    const itemRoute=item?.normal && item.page.route ? basicRoute(board,item.page.route) : [];
+    tab="bios";menu=board;showIfr=false;variant="";routeNotice="";
+    restoreProfile();
+    if(fromExpert) filter="";
+    trail=route.length?route:rootRoute(board.tabs.find(([,id])=>id!=null)?.[1]);
+    if (!listing() && itemRoute.length && itemRoute.at(-1).id===item.page.id
+        && trail.at(-1)?.id!==item.page.id) trail=itemRoute;
+    showBoard(item);
+    return;
+  }
   if (tab==="bios") {
-    if (!expert && expertFilters.includes(filter)) filter="";
-    if (!expert && !listing() && menuPage()?.normal.includes(visible[current])) showIfr=false;
     showBoard(visible[current]);
-  } else render();
+  } else {
+    const saved=db.firmware.length && tab==="profiles" ? captureNavigation() : undefined;
+    render();
+    if (saved) restoreView(saved);
+  }
 };
 $("tabs").onclick=e=>{
   if (!e.target.dataset.tab || !db) return;
+  if (tab!==e.target.dataset.tab) rememberNavigation();
   if (tab==="bios" && e.target.dataset.tab==="profiles" && snapshot && snapshot.name!==profileName) {
     const candidates=db.profiles.filter(p=>p.version===snapshot.version && p.digest!==snapshot.digest);
     previousName=(candidates.find(p=>p.name===profileName) || candidates.at(-1))?.name || "";
@@ -977,13 +1238,22 @@ $("tabs").onclick=e=>{
   reset();
 };
 $("status").onclick=()=>{if(db){if(!expert)return openSettings();tab="sources";reset();}};
-$("theme").onchange=()=>{document.documentElement.dataset.theme=$("theme").value;saveAppearance();};
+$("theme").onchange=()=>{
+  document.documentElement.dataset.theme=$("theme").value;
+  send("caption:"+$("theme").value);
+  saveAppearance();
+};
 document.onkeydown=e=>{
   if ($("viewer").open || editor.open || $("preferences").open) return;
+  if (e.altKey && !e.ctrlKey && !e.shiftKey && ["ArrowLeft","ArrowRight"].includes(e.key)) {
+    e.preventDefault();
+    if (!e.repeat) traverseNavigation(e.key==="ArrowLeft"?-1:1);
+    return;
+  }
   if(e.key==="F1"){
     e.preventDefault();
     const {actions,open}=beginDialog("Keyboard help","BIOS Workbench");
-    for(const [keys,action] of [["Ctrl + F","Search"],["↑ / ↓","Switch row"],["Enter","Open marked BIOS row"],["F2","Edit Custom"],["Ctrl + Z / Y","Undo / redo change"],["Ctrl + Enter","Review plan"],["Esc","Cancel editing or go back"]])
+    for(const [keys,action] of [["Ctrl + F","Search"],["Alt + Left / Right","Previous / next view"],["↑ / ↓","Switch row"],["Enter","Open marked BIOS row"],["F2","Edit Custom"],["Ctrl + Z / Y","Undo / redo change"],["Ctrl + Enter","Review plan"],["Esc","Cancel editing or go back"]])
       editor.append(pair(keys,action));
     editor.append(note("Plan commands apply in the BIOS view outside input fields."));
     const done=button("Close",()=>editor.close(),"action primary");
@@ -1002,11 +1272,47 @@ document.onkeydown=e=>{
   const next=current+(e.key==="ArrowDown"?1:-1);
   if (next>=0 && next<visible.length) {
     if (!$("rows").querySelector('[data-index="'+next+'"]')) appendRows();
-    activate(next);selected.focus({preventScroll:true});selected.scrollIntoView({block:"nearest"});
+    activate(next);selected.focus({preventScroll:true});scrollRowIntoView($("rows"),selected);
   }
 };
+for (const button of document.querySelectorAll("[data-window]")) {
+  button.onclick = event => {
+    if (event.isTrusted) send("window:" + button.dataset.window);
+  };
+}
+let reloadPending=false;
+const editingView=()=>editor.open || quickEdit || pendingEdit;
+function resumeReload() {
+  if (!reloadPending || editingView()) return;
+  reloadPending=false;
+  send("load");
+}
 window.chrome.webview.addEventListener("message",e=>{
   const msg=e.data;
+  if (msg.profilesChanged || (msg.data && db && !msg.imported && editingView())) {
+    if (msg.status) {checking=false;message=msg.status;}
+    reloadPending=true;
+    resumeReload();
+    return;
+  }
+  if (msg.sourceStatus) {
+    const status=$("preferences").open && !$("boardSlots").hidden?
+      $("boardSourceStatus"):$("sourceStatus") || $("releaseLinkStatus");
+    if(status) status.textContent=msg.sourceStatus;
+    return;
+  }
+  if (typeof msg.windowMaximized === "boolean") {
+    const toggle = $("windowToggle");
+    const label = msg.windowMaximized ? "Restore down" : "Maximize";
+    toggle.textContent = msg.windowMaximized ? "❐" : "□";
+    toggle.title = label;
+    toggle.setAttribute("aria-label", label);
+  }
+  if(msg.inventory){
+    inventory=msg.inventory;
+    for (const card of document.querySelectorAll("[data-system-inventory]")) fillSystemInventory(card);
+    return;
+  }
   if(msg.portable || msg.portableError){
     backingUp=false;syncSettings();
     $("portableResult").textContent=msg.portableError || "Verified and saved · "+msg.portable;
@@ -1017,7 +1323,7 @@ window.chrome.webview.addEventListener("message",e=>{
     $("compact").disabled=$("saveSystem").disabled=false;
     $(savingSystem).textContent=msg.hardwareError || "Saved";
     if(msg.hardwareSaved){
-      hardware=msg.hardwareSaved;
+      hardware={...defaultHardware,...msg.hardwareSaved};
       document.body.classList.toggle("compact",hardware.compact);
       if(savingSystem==="systemResult") render();
     }
@@ -1033,7 +1339,11 @@ window.chrome.webview.addEventListener("message",e=>{
     if (editor.open && check?.dataset.request===msg.preview) check.onpreview(msg);
     return;
   }
-  if (msg.saved || msg.exported || msg.planError) return editResult(msg);
+  if (msg.saved || msg.exported || msg.planError) {
+    editResult(msg);
+    resumeReload();
+    return;
+  }
   if (msg.picture!=null) return receivePicture(msg);
   if(msg.importCancelled || msg.importError) return importResult(msg);
   if(msg.automatic!==undefined) automatic=msg.automatic;
@@ -1051,16 +1361,18 @@ window.chrome.webview.addEventListener("message",e=>{
     return;
   }
   if(msg.error || msg.status) {checking=false;availability="";message=msg.error || msg.status;}
+  let savedView;
   if (msg.data) {
     availability="";
     const first=!db;
     if(first && msg.hardware){
-      hardware=msg.hardware;
+      hardware={...defaultHardware,...msg.hardware};
       document.body.classList.toggle("compact",hardware.compact);
     }
     if (first && msg.appearance) {
       const [theme,mode]=msg.appearance.split(":");
       document.documentElement.dataset.theme=$("theme").value=theme;
+      send("caption:"+theme);
       expert=mode==="expert";
     }
     const library=editor.open && editor.querySelector(".profileLibrary");
@@ -1069,7 +1381,17 @@ window.chrome.webview.addEventListener("message",e=>{
       editor.close();
       message="Data reloaded · open draft discarded";
     }
+    const sameFirmware=!first && db.firmware.length===msg.data.firmware.length &&
+      db.firmware.every((fw,i)=>fw.archive===msg.data.firmware[i].archive);
+    if (sameFirmware) {
+      if (!msg.imported && !editor.open) savedView=captureNavigation();
+      msg.data.firmware=db.firmware;
+      msg.data.menus=db.menus;
+    } else {
+      viewBack.length=viewForward.length=0;syncNavigation();
+    }
     db=msg.data;device=msg.device;
+    if (sameFirmware && menu) restoreProfile();
     if (preserve) library.rebind();
     if(msg.imported) importResult(msg);
     if ($("viewer").open && !db.menus[version]?.files.length) $("viewer").close();
@@ -1089,4 +1411,5 @@ window.chrome.webview.addEventListener("message",e=>{
     if (!first && tab==="profiles" && !previousName) filter="";
   }
   render();
+  if (savedView && savedView.tab===tab && savedView.version===version) restoreView(savedView);
 });

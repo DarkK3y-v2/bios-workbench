@@ -5,7 +5,12 @@ use crate::{
     profile::{self, Profile},
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, fs, io::Read, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Read,
+    path::Path,
+};
 
 // ZIP SHA-256 published by ASRock for X870E Nova WiFi, checked 2026-12-13.
 pub const KNOWN: [(&str, &str); 4] = [
@@ -35,6 +40,7 @@ pub struct Library {
     pub plans: BTreeMap<String, crate::plan::Plan>,
     pub profiles: Vec<Profile>,
     pub warnings: Vec<String>,
+    pub local_archives: BTreeSet<String>,
 }
 pub fn version_key(version: &str) -> Option<(u16, u16)> {
     let (a, b) = version.split_once('.')?;
@@ -144,11 +150,9 @@ pub fn load(root: &Path) -> Library {
         "Database/Profiles",
     ] {
         let path = root.join(dir);
-        if dir.starts_with("Database") && !path.exists() {
-            continue;
-        }
         let entries = match fs::read_dir(path) {
             Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
                 lib.warnings.push(format!("{dir} · {e}"));
                 continue;
@@ -195,8 +199,17 @@ pub fn load(root: &Path) -> Library {
                     if lib.firmware.iter().any(|f| f.version == version) {
                         return Err("Version already exists".into());
                     }
-                    lib.firmware
-                        .push(firmware::analyze(&bytes, version, &digest)?);
+                    let fw = firmware::analyze(&bytes, version, &digest)?;
+                    if !KNOWN.iter().any(|&(v, h)| v == version && h == digest)
+                        && !crate::update::recorded_checksum(
+                            &root.join("Database"),
+                            version,
+                            &digest,
+                        )
+                    {
+                        lib.local_archives.insert(digest);
+                    }
+                    lib.firmware.push(fw);
                     Ok(())
                 })
             };
@@ -263,6 +276,7 @@ pub fn portable(root: &Path, lib: &Library, exe: &Path) -> Result<String> {
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         let stored =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip.add_directory("Originals/", stored)?;
         let mut archives = std::collections::BTreeSet::new();
         let mut profiles = 0;
         for folder in [
@@ -295,13 +309,19 @@ pub fn portable(root: &Path, lib: &Library, exe: &Path) -> Result<String> {
                     && matches!(folder, "Database" | "Originals/BIOS-Firmware");
                 let profile = folder.ends_with("/Profiles");
                 let image = folder == "Screenshots" && lower.ends_with(".bmp");
+                let receipt = folder == "Database"
+                    && lower.ends_with(".asrock")
+                    && lib.firmware.iter().any(|fw| {
+                        !lib.local_archives.contains(&fw.archive)
+                            && crate::update::receipt_name(&fw.version, &fw.archive) == leaf
+                    });
                 let metadata = folder == "Database"
                     && (matches!(
                         leaf.as_str(),
                         "appearance" | "hardware.json" | "auto-update"
                     ) || (lower.ends_with(".json")
                         && (lower.starts_with("profile-") || lower.starts_with("plan-"))));
-                if !(archive || profile || image || metadata) {
+                if !(archive || profile || image || metadata || receipt) {
                     continue;
                 }
                 if !kind.is_file()
@@ -315,10 +335,17 @@ pub fn portable(root: &Path, lib: &Library, exe: &Path) -> Result<String> {
                         firmware::LIMIT
                     } else if profile {
                         0xf055
+                    } else if receipt {
+                        64
                     } else {
                         10_000_000
                     },
                 )?;
+                if receipt
+                    && !leaf.ends_with(&format!("-{}.asrock", String::from_utf8_lossy(&bytes)))
+                {
+                    return Err("Firmware checksum receipt has changed".into());
+                }
                 let hash = firmware::hash(&bytes);
                 if archive {
                     if !lib.firmware.iter().any(|fw| fw.archive == hash) {
@@ -353,6 +380,9 @@ pub fn portable(root: &Path, lib: &Library, exe: &Path) -> Result<String> {
         zip.write_all(&serde_json::to_vec_pretty(&sums)?)?;
         zip.finish()?.sync_all()?;
         let mut check = zip::ZipArchive::new(fs::File::open(&temp)?)?;
+        if !check.by_name("Originals/")?.is_dir() {
+            return Err("Workspace directory missing from backup".into());
+        }
         for (entry, expected) in sums {
             let mut bytes = Vec::new();
             check.by_name(&entry)?.read_to_end(&mut bytes)?;
@@ -427,11 +457,11 @@ mod tests {
     fn imports_are_verified_and_do_not_replace_sources() {
         let root = Path::new("target/v0.2").join(format!("import-check-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        fs::create_dir_all(root.join("Originals/Profiles")).unwrap();
-        fs::create_dir(root.join("Originals/BIOS-Firmware")).unwrap();
+        fs::create_dir(root.join("Originals")).unwrap();
         let archive = Path::new("Originals/BIOS-Firmware/X870E Nova WiFi(4.70)ROM.zip");
         let p = Path::new("Originals/Profiles/userdefault1x-4.70");
         let lib = load(&root);
+        assert!(lib.warnings.is_empty());
         assert!(import(&root, &lib, p, "import-profile").is_err());
         assert!(import(&root, &lib, p, "import-bios").is_err());
         assert!(!root.join("Database").exists());
@@ -443,12 +473,16 @@ mod tests {
         assert!(import(&root, &lib, archive, "import-bios").is_err());
         assert!(import(&root, &lib, archive, "import-profile").is_err());
         let (_, name) = import(&root, &lib, p, "import-profile").unwrap();
-        let lib = load(&root);
+        let mut lib = load(&root);
         assert!(lib.warnings.is_empty());
         assert!(lib.profiles[0].imported);
         assert_eq!(Some(&lib.profiles[0].name), name.as_ref());
         assert!(!lib.profiles[0].values.is_empty());
         assert!(import(&root, &lib, p, "import-profile").is_err());
+        let renamed = root.join("renamed-same-profile");
+        fs::copy(p, &renamed).unwrap();
+        assert!(import(&root, &lib, &renamed, "import-profile").is_err());
+        fs::remove_file(renamed).unwrap();
         let second = root.join(p.file_name().unwrap());
         fs::copy("Originals/Profiles/userdefault1-4.70", &second).unwrap();
         assert!(import(&root, &lib, &second, "import-profile").is_err());
@@ -456,12 +490,25 @@ mod tests {
             fs::read(root.join("Database/Profiles").join(name.unwrap())).unwrap(),
             fs::read(p).unwrap()
         );
-        assert_eq!(
-            fs::read_dir(root.join("Originals/Profiles"))
-                .unwrap()
-                .count(),
-            0
-        );
+        assert_eq!(fs::read_dir(root.join("Originals")).unwrap().count(), 0);
+        let profile = &lib.profiles[0];
+        let request = serde_json::json!({
+            "archive": KNOWN[0].1, "draft": "My plan", "action": "import",
+            "value": "Portable test", "origin": profile.name, "key": profile.digest
+        });
+        crate::plan::edit(&root, &mut lib, &request.to_string()).unwrap();
+        let checkpoint = serde_json::json!({
+            "archive": KNOWN[0].1, "draft": "Portable test", "action": "checkpoint",
+            "value": "Keep this stability note"
+        });
+        crate::plan::edit(&root, &mut lib, &checkpoint.to_string()).unwrap();
+        let image = crate::navigation::picture(KNOWN[0].1, 110).unwrap().0;
+        fs::create_dir(root.join("Screenshots")).unwrap();
+        fs::copy(
+            Path::new("Screenshots").join(image),
+            root.join("Screenshots").join(image),
+        )
+        .unwrap();
         let backup = root.join(portable(&root, &lib, &std::env::current_exe().unwrap()).unwrap());
         let mut zip = zip::ZipArchive::new(fs::File::open(&backup).unwrap()).unwrap();
         assert!(zip.by_name("SHA256.json").is_ok());
@@ -476,7 +523,31 @@ mod tests {
             .read_to_end(&mut bytes)
             .unwrap();
         assert_eq!(bytes, fs::read(p).unwrap());
+        let restored = root.join("restored");
+        zip.extract(&restored).unwrap();
         drop(zip);
+        let exe = restored.join("bios-workbench.exe");
+        assert!(restored.join("Originals").is_dir());
+        let resolved = crate::workspace_root(Some(&exe), root.clone());
+        assert_eq!(resolved, restored);
+        let recovered = load(&resolved);
+        fs::remove_dir(restored.join("Originals")).unwrap();
+        assert_eq!(crate::workspace_root(Some(&exe), root.clone()), restored);
+        assert!(recovered.warnings.is_empty());
+        assert!(recovered.plans[KNOWN[0].1] == lib.plans[KNOWN[0].1]);
+        assert_eq!(recovered.profiles[0].digest, lib.profiles[0].digest);
+        assert_eq!(
+            recovered.picture(&restored, 110).unwrap(),
+            lib.picture(&root, 110).unwrap()
+        );
+        fs::remove_file(
+            restored
+                .join("Database/Profiles")
+                .join(p.file_name().unwrap()),
+        )
+        .unwrap();
+        assert!(portable(&restored, &recovered, &restored.join("bios-workbench.exe")).is_err());
+        fs::remove_dir_all(&restored).unwrap();
         fs::remove_file(&backup).unwrap();
         let dir = root.join("Database/Sicherungen");
         assert!(portable(&root, &lib, &root.join("missing.exe")).is_err());
@@ -489,13 +560,9 @@ mod tests {
         fs::remove_file(second).unwrap();
         fs::remove_file(root.join("Database/Profiles").join(p.file_name().unwrap())).unwrap();
         fs::remove_file(root.join(format!("Database/4.70-{}.zip", KNOWN[0].1))).unwrap();
-        for dir in [
-            "Database/Profiles",
-            "Database",
-            "Originals/Profiles",
-            "Originals/BIOS-Firmware",
-            "Originals",
-        ] {
+        fs::remove_file(root.join(format!("Database/plan-{}.json", KNOWN[0].1))).unwrap();
+        fs::remove_file(root.join("Screenshots").join(image)).unwrap();
+        for dir in ["Database/Profiles", "Database", "Originals", "Screenshots"] {
             fs::remove_dir(root.join(dir)).unwrap();
         }
         fs::remove_dir(root).unwrap();
@@ -563,6 +630,55 @@ mod tests {
             let screens = corpus["screens"].as_array().unwrap();
             assert_eq!(screens.len(), 124);
             assert_eq!(board.files.len(), 124);
+            let help: BTreeMap<usize, Vec<serde_json::Value>> =
+                serde_json::from_str(include_str!("historical-help-4.70.json")).unwrap();
+            assert_eq!(help.values().map(Vec::len).sum::<usize>(), 92);
+            let mut matching_help = 0;
+            let normalize = |text: &str| {
+                text.bytes()
+                    .filter(u8::is_ascii_alphanumeric)
+                    .map(|byte| byte.to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+            };
+            for (image, entries) in help {
+                assert!((1..=screens.len()).contains(&image));
+                let page = pages.iter().find(|p| p.images.contains(&image)).unwrap();
+                let module = &fw.modules[page.module];
+                for entry in entries {
+                    let mut matches = page
+                        .rows
+                        .iter()
+                        .filter_map(|row| {
+                            if !row.images.contains(&image) {
+                                return None;
+                            }
+                            Some(match &row.entry {
+                                Entry::Question(i) => {
+                                    (format!("q{i}"), module.questions[*i].help.as_str())
+                                }
+                                Entry::Link(i) => (
+                                    format!("l{i}"),
+                                    module.forms[page.form].links[*i].help.as_str(),
+                                ),
+                                Entry::Caption(label) => (format!("c{label}"), ""),
+                                Entry::Candidates(_) => return None,
+                            })
+                        })
+                        .filter(|(key, _)| Some(key.as_str()) == entry["row"].as_str());
+                    let (_, original) = matches
+                        .next()
+                        .unwrap_or_else(|| panic!("Image {image}: {entry}"));
+                    assert!(matches.next().is_none());
+                    if entry["firmwareMatch"] == true {
+                        assert_eq!(
+                            normalize(original),
+                            normalize(entry["text"].as_str().unwrap())
+                        );
+                        matching_help += 1;
+                    }
+                }
+            }
+            assert_eq!(matching_help, 78);
             let mut files = HashSet::new();
             let mut observed = HashSet::new();
             let mut display_only = HashSet::new();
@@ -896,6 +1012,61 @@ mod tests {
         assert_eq!(base.digest, profile("No User-copy-4.70").digest);
         let other = profile("userdefault1x-4.70");
         let board = &lib.menus["4.70"];
+        // The photographed AOD entry is separate from the static CBS question.
+        let aod_eco = board
+            .pages
+            .iter()
+            .find(|p| p.images.contains(&110))
+            .unwrap();
+        let aod = &fw.modules[aod_eco.module];
+        assert!(aod.stores.iter().any(|s| s.name == "AodSetupRpl"));
+        let aod_form = &aod.forms[aod_eco.form];
+        assert_eq!(aod_form.id, 0x0133);
+        assert!(!aod.questions.iter().any(|q| q.form == aod_form.id));
+        let aod_row = aod_eco
+            .rows
+            .iter()
+            .find(|row| row.entry == Entry::Caption("ECO Mode".into()))
+            .unwrap();
+        let [reading] = aod_row.observations.as_slice() else {
+            panic!("Expected one observation for AOD ECO Mode");
+        };
+        assert_eq!((reading.image, reading.text.as_str()), (110, "Auto"));
+        assert!(reading.raw.is_none());
+
+        let cbs_eco = board.pages.iter().find(|p| p.images.contains(&68)).unwrap();
+        let cbs = &fw.modules[cbs_eco.module];
+        assert!(cbs.stores.iter().any(|s| s.name == "AmdSetupRPL"));
+        assert_eq!(cbs.forms[cbs_eco.form].id, 0x7006);
+        let (qi, q) = cbs
+            .questions
+            .iter()
+            .enumerate()
+            .find(|(_, q)| q.form == 0x7006 && q.id == 0x704b)
+            .unwrap();
+        assert_eq!((q.name.as_str(), q.kind), ("ECO Mode", "OneOf"));
+        let cbs_row = cbs_eco
+            .rows
+            .iter()
+            .find(|row| row.entry == Entry::Question(qi))
+            .unwrap();
+        let reading = cbs_row.observations.iter().find(|r| r.image == 68).unwrap();
+        assert_eq!(reading.text, "Disable");
+        let value = reading.raw.as_deref().unwrap();
+        assert!(
+            cbs_row
+                .observations
+                .iter()
+                .all(|r| r.text == reading.text && r.raw.as_deref() == Some(value))
+        );
+        for sample in [base, other] {
+            let field = sample
+                .values
+                .iter()
+                .find(|v| v.module == cbs_eco.module && v.question == qi)
+                .unwrap();
+            assert_eq!(field.value, value);
+        }
         let led = &board
             .pages
             .iter()

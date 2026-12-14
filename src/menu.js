@@ -6,12 +6,8 @@ const extendRoute = (route,item) => [...route,{id:item.row.target,via:item.index
 const routeLinks = (route,board=menu) => route.slice(1).map((step,n)=>board.pages[route[n].id].items[step.via]);
 function routeParts(pages,route) {
   return route.map(({id},n)=>{
-    const {m,form,category,images}=pages[id];
-    if(images.includes(85) && form.name==="AMD Overclocking Option") return "AMD Overclocking";
-    if (category) return formLabel(form)+" · Setup category";
-    const variant=variants(m);
-    const suffix=variant && !images.length && (!n || pages[route[n-1].id].m!==m) ? " · "+variant.slice(8).toUpperCase() : "";
-    return formLabel(form)+suffix;
+    const {m,title,variantSuffix}=pages[id];
+    return title+((!n || pages[route[n-1].id].m!==m)?variantSuffix:"");
   });
 }
 const routeName = (pages,route) => routeParts(pages,route).join("  ›  ");
@@ -24,7 +20,8 @@ function indexedMenu(fw) {
 function buildMenu(fw, board) {
   const pages = board.pages.map((p,id) => {
     const m = fw.modules[p.module], form = m.forms[p.form];
-    const page = {id,m,form,images:p.images};
+    const page = {id,m,form,images:p.images,title:p.title,variantSuffix:p.variant_suffix,category:p.category,
+      route:p.route.length?p.route:undefined,localRoute:p.local_route.length?p.local_route:undefined,parts:p.parts};
     page.items = p.rows.map((row,index) => {
       const q = m.questions[row.question], link = form.links[row.link];
       const store = q && m.stores.find(s=>s.id===q.store);
@@ -33,67 +30,24 @@ function buildMenu(fw, board) {
         ...form.links.filter(other=>other.id===id)
       ]);
       const names = [...new Set(alternatives.map(a=>a.name).filter(Boolean))];
-      // The suffix is a format for a runtime reading. Keep the unmodified label in the Explorer.
       const title = row.caption || names.join(" / ") || q?.name || link?.name ||
         (q ? "Question "+hex(q.id) : link ? "Reference "+hex(link.id) : "Unclear mapping");
-      const name = title.replace(/\[1;37;m.*?\[;;m/g,"").trim() || title;
+      const name = withoutRuntimeReading(title);
       const self = link && !link.guid && link.target===form.id;
       const unclear = !!(row.caption || row.candidates || (link?.target!=null && !self && row.target==null));
       return {fw,m,form,store,page,row,index,q,link,name,alternatives,self,unclear};
     });
     page.ifr = page.items.filter(i=>i.q || i.link);
     page.normal = p.images.length ? p.order.map(n=>page.items[n]) : page.ifr;
+    for (const item of page.normal) item.normal = true;
     return page;
   });
-  // Prefer paths via the observed rows. Recover other variants in a second pass.
-  const queue = [];
-  for (const [,id] of board.tabs) {
-    if (id==null) continue;
-    pages[id].route = rootRoute(id);
-    queue.push(pages[id]);
-    // The generic category can link back to its same-named board tab.
-    const root=pages[id];
-    for (const item of root.ifr) {
-      const dest=pages[item.row.target];
-      if (dest?.m===root.m && dest.form.name===root.form.name &&
-          dest.ifr.some(i=>i.row.target===id && i.link.name===root.form.name)) dest.category=true;
-    }
-  }
-  for (const mode of ["normal","ifr"]) for (const page of queue) {
-    for (const item of page[mode]) {
-      const dest = pages[item.row.target];
-      if (!dest || dest.route) continue;
-      dest.route = extendRoute(page.route,item);
-      queue.push(dest);
-    }
-  }
-  // Follow disconnected AMD OC form sets internally, without inventing a board link.
-  const incoming=new Set(pages.flatMap(p=>p.ifr.map(i=>i.row.target)));
-  for (const m of fw.modules.filter(m=>variants(m)?.startsWith("AodSetup"))) {
-    const members=pages.filter(p=>p.m===m);
-    if (members.some(p=>p.route)) continue;
-    const roots=members.filter(p=>!incoming.has(p.id));
-    if (roots.length!==1 || roots[0].form.name!=="AMD Overclocking Option") continue;
-    const local=[roots[0]];
-    local[0].localRoute=rootRoute(local[0].id);
-    for (const page of local) {
-      for (const item of page.ifr) {
-        const dest=pages[item.row.target];
-        if (dest?.m!==m || dest.localRoute) continue;
-        dest.localRoute=extendRoute(page.localRoute,item);
-        local.push(dest);
-      }
-    }
-    queue.push(...local);
-  }
   const items = [], byQuestion=new Map();
   for (const page of pages) {
-    page.parts=page.route ? routeParts(pages,page.route) :
-      page.localRoute ? ["No menu path",...routeParts(pages,page.localRoute)] :
-      ["No menu path",shortLabel(page.m),formLabel(page.form)];
     const path=page.parts.join("  ›  ");
     for (const item of page.items) {
       const {name,m,form,q,link,row,store,alternatives} = item;
+      item.searchTitle = name.toLowerCase();
       item.path = path;
       if (q) byQuestion.set(q,byQuestion.has(q)?null:item);
       const target=pages[row.target];
@@ -106,7 +60,7 @@ function buildMenu(fw, board) {
       items.push(item);
     }
   }
-  return {fw,pages,items,byQuestion,orderedPages:queue,tabs:board.tabs,files:board.files};
+  return {fw,pages,items,byQuestion,orderedPages:board.ordered.map(id=>pages[id]),tabs:board.tabs,files:board.files};
 }
 
 let menu, trail = [], showIfr = false, variant = "", routeNotice = "";
@@ -118,6 +72,12 @@ const assumedEntry = (route,board=menu) => route && routeLinks(route,board).some
 const routeFor = page => listing() ? pathTo(page) : trail;
 const isReturn = item => routeFor(item.page).some(step=>step.id===item.row.target);
 const expertFilters=["all","image","only","detached","dim","hidden","variant","unclear"];
+const expertFilter=key=>expertFilters.includes(key) || ["pictured","mismatch","deviations","conflicts"].includes(key);
+function basicRoute(board,route) {
+  if (!board.tabs.some(([,id])=>id===route[0]?.id)) return [];
+  const hidden=routeLinks(route,board).findIndex(item=>!item.normal);
+  return hidden<0 ? route : route.slice(0,hidden+1);
+}
 const menuFilters = [
   ["personal","My settings",i=>starred(i) || overridden(i)!=null || reading(i)],
   ["favorites","Favorites",starred],
@@ -145,7 +105,8 @@ const menuFilters = [
   ["variant","AMD variants",i=>variants(i.m)],
   ["unclear","Unclear",i=>i.unclear]
 ];
-function openPage(route, item) {
+function openPage(route, item, reopen) {
+  if (reopen || listing() || route!==trail || item!==visible[current]) rememberNavigation(reopen);
   trail = route;
   routeNotice = "";
   showIfr = !!(item && !item.page.normal.includes(item));
@@ -245,7 +206,12 @@ function restoreProfile() {
   chooseSnapshot(saved ? db.profiles.find(p=>p.name===saved[0] && p.digest===saved[1])?.name : referenceProfile()?.name);
 }
 function selectProfile(name) {
-  rememberProfile(name);
+  const selected=db.profiles.find(p=>p.name===name && p.version===version);
+  if (!book() || (!book().reference && !selected) || (selected && selected===referenceProfile())) {
+    rememberProfile(selected?.name);
+  } else {
+    submitEdit("reference",selected?.name||"",undefined,selected?.digest||"");
+  }
   showBoard(visible[current]);
 }
 function openList(key) {
@@ -327,14 +293,15 @@ function showBoard(focusItem) {
   rail.replaceChildren();
   const setup=$("setup");
   const profiles=db.profiles.filter(p=>p.version===version);
-  const picker=select("Imported profile",[["",profiles.length?"Select profile …":"No profile"],...profiles.map(p=>[p.name,profileLabel(p)])],
+  const picker=select("Configured profile",[["","No profile"],...profiles.map(p=>[p.name,profileLabel(p)])],
     snapshot?.name || "",selectProfile);
-  picker.disabled=!profiles.length;
-  picker.title=snapshot?.name || "No export selected";
+  picker.disabled=!profiles.length || pendingEdit?.action==="reference";
+  picker.title=snapshot?.name || "Select a reference for this BIOS";
   setup.replaceChildren(select("Firmware",db.firmware.map(f=>[f.version,"BIOS "+f.version]),version,v=>{
     version=v;reset();
   }),text("small",snapshot?(snapshot===referenceProfile()?"Configured · Reference":"* Import · experimental"):"Configured · Import"),picker);
   setup.append(button("Profile library  ›",profileLibrary,"libraryLink"));
+  if (book()?.reference && !referenceProfile()) setup.append(note("Saved reference missing or replaced."));
   if (book()) {
     const picker=button("",managePlans,"manage");
     picker.append(icon("plan"),text("strong",draft().name),text("span","•••"));
@@ -370,7 +337,7 @@ function showBoard(focusItem) {
   else personalMenu(rail);
   if (expert && !personal) rail.append(button("Expert filter  ›",()=>openList("all"),"node hi"));
   side.scrollTop=focusItem?offset:0;
-  if (!focusItem) rail.querySelector(".current")?.scrollIntoView({block:"nearest"});
+  if (!focusItem) scrollRowIntoView(side,rail.querySelector(".current"));
   const input = text("input");
   input.type="search";input.id="query";input.placeholder="Search BIOS …";input.value=search;
   input.setAttribute("aria-label","Search all menus, questions and firmware entries");
@@ -396,7 +363,7 @@ function personalMenu(rail) {
   for (const [key,name,test] of menuFilters) {
     if (key==="comparePlans" && !otherDraft()) continue;
     if (key==="resolved" && !draft()?.base) continue;
-    if (!expert && (expertFilters.includes(key) || ["pictured","mismatch","deviations","conflicts"].includes(key))) continue;
+    if (!expert && expertFilter(key)) continue;
     if (["pending","mismatch","deviations"].includes(key) && !snapshot) continue;
     if (["pictured","mismatch"].includes(key) && !menu.files.length) continue;
     if (key==="all") rail.append(text("small","Expert filter"));
@@ -413,15 +380,19 @@ function personalMenu(rail) {
 
 function menuResults(query,choice) {
   query=query.replace(/\s*[›>→\\]\s*/g,"  ›  ");
-  const found=menu.items.filter(i=>(!choice || choice[2](i)) && (!variant || variants(i.m)===variant) &&
-    (!query || (expert || (i.page.route && i.page.normal.includes(i))) && i.haystack.includes(query)));
+  const found=menu.items.filter(i=>(!query || i.haystack.includes(query) && (expert || (i.page.route && i.normal))) &&
+    (!variant || variants(i.m)===variant) && (!choice || choice[2](i)));
   if (query) {
     // Exact titles before partial titles and indirect matches. Prefer pictured rows on ties.
-    const rank=i=>{
-      const name=i.name.toLowerCase();
-      return (name===query ? 0 : name.includes(query) ? 2 : 4) + (i.row.images ? 0 : 1);
-    };
-    found.sort((a,b)=>rank(a)-rank(b));
+    const ranks=[[],[],[],[],[],[]];
+    for (const item of found) {
+      const name=item.searchTitle;
+      const rank=(name===query ? 0 : name.includes(query) ? 2 : 4) + (item.row.images ? 0 : 1);
+      ranks[rank].push(item);
+    }
+    return ranks.flat();
+  } else if (choice?.[0]==="advice" && hardware.goal!=="balanced") {
+    found.sort((a,b)=>recommendationPriority(b,hardware.goal)-recommendationPriority(a,hardware.goal));
   }
   return found;
 }
@@ -458,7 +429,9 @@ function refreshMenu(focusItem) {
   if(filter==="resolved") controls.append(note("Verified individual values of the profile base and custom changes. Multiple BIOS rows may affect the same field."));
   if(filter==="favorites") controls.append(note("The star next to a setting saves it for this BIOS."));
   if(filter==="deviations") controls.append(note("Export deviations from unique firmware requirements. Mapping is experimental."));
-  if(filter==="advice") controls.append(note("Ryzen 9 9950X3D · Select a setting to see its purpose, benefits and trade-offs."));
+  if(filter==="advice") controls.append(note(hardware.goal!=="balanced" && !search.trim()?
+    "Settings relevant to your goal appear first. Select a setting to review its trade-offs.":
+    "Select a setting to see its purpose, benefits and trade-offs."));
   if (filter==="pictured" || filter==="mismatch") {
     let hint="Historical captures · Image number on the right opens the source.";
     if (snapshot) {
@@ -547,7 +520,7 @@ function refreshMenu(focusItem) {
   while (rows.childElementCount<=index) appendRows();
   activate(index);
   if (focusItem && selected) {
-    selected.scrollIntoView({block:"nearest"});
+    scrollRowIntoView(rows,selected);
     if(!editor.open && document.activeElement!==$("query")) selected.focus({preventScroll:true});
   }
 }
@@ -584,9 +557,18 @@ function openPicture(number) {
     const selectedRow=visible[current];
     const focus=selectedRow?.page===page && selectedRow.row.images?.includes(number) ? selectedRow :
       page.normal.find(i=>i.row.images?.includes(number));
-    openPage(!listing() && page===menuPage() ? trail : pathTo(page),focus);
+    openPage(!listing() && page===menuPage() ? trail : pathTo(page),focus,()=>openPicture(number));
   };
   $("pictureStatus").textContent="Capture is being verified …";
+  const help=$("pictureHelp");
+  const notes=isReference470(menu.fw)?historicalHelp470[number] || []:[];
+  help.hidden=!notes.length;
+  help.open=false;
+  help.replaceChildren(text("summary","Historical BIOS help"));
+  for (const entry of notes) {
+    help.append(note(entry.label+" · "+(entry.firmwareMatch?"Text matches firmware help":"Reference transcription · verify in the image")),
+      text("p",entry.text,"original"));
+  }
   $("zoom").disabled=true;
   img.hidden=true;
   img.removeAttribute("src");
@@ -747,16 +729,25 @@ function homePage(page) {
   const wrap=text("div",undefined,"homeBody"), hero=text("div",undefined,"hero");
   const head=text("div");
   head.append(text("small","ASRock   /   BIOS "+version),text("h1","X870E Nova WiFi"),
-    text("p",device.board==="X870E Nova WiFi"?device.cpu || "CPU unknown":"Local firmware archive"));
+    text("p","Local firmware archive"));
   const active=windowsMatches(menu.fw);
   head.append(text("span",active?"Windows reports this BIOS version":"Archive view · Windows reports "+(device.version || "no version"),"machine"+(active?" hi":"")));
   if (expert && page.images.length) head.append(pictureButton(page.images));
   hero.append(head,$("silicon").content.cloneNode(true));
   const release=text("div",undefined,"release");
   const status=text("span");status.id="releaseState";status.setAttribute("role","status");
+  const fallback=text("div");
+  fallback.id="releaseFallback";
+  fallback.hidden=true;
+  const linkStatus=text("p",undefined,"note");
+  linkStatus.id="releaseLinkStatus";
+  linkStatus.setAttribute("role","status");
+  fallback.append(sourceLink("Open ASRock BIOS page","https://pg.asrock.com/mb/amd/X870E%20Nova%20WiFi/bios.html"),linkStatus);
+  const releaseInfo=text("div",undefined,"releaseInfo");
+  releaseInfo.append(status,fallback);
   const check=button("",checkRelease,"action");check.id="releaseCheck";
-  release.append(icon("chip"),status,check);
-  wrap.append(hero,release);
+  release.append(icon("chip"),releaseInfo,check);
+  wrap.append(hero,release,systemInventoryCard());
   const list=text("div",undefined,"launches");
   function launch(title,sub,glyph,fn) {
     const b=button("",fn,"launch");
@@ -773,16 +764,28 @@ function homePage(page) {
     const blocked=own.filter(r=>r.blocked).length,open=own.filter(r=>r.unknown).length;
     launch("Review plan",blocked+" blocked · "+open+" with unresolved rules","compare",reviewPlan);
   }
+  const last=lastExportCheck(draft());
+  if (last) {
+    const source=last.entry.verification.profile;
+    launch("Last export check",last.entry.verification.profile.name+" · "+readTime(last.entry)+" · "+last.status,"reading",
+      ()=>reviewPlan({verifyExport:true,exportName:source.name,exportDigest:source.digest}));
+  } else if (countPlan) {
+    launch("Verify against a BIOS export","No saved check for this plan","reading",()=>reviewPlan({verifyExport:true}));
+  }
   if(snapshot && book()) launch("Create plan from profile",profileLabel(snapshot)+" · "+count(snapshot.values.length)+" Mappings","plan",()=>managePlans(true));
   const rec=menu.items.filter(guideFor).length;
   if (rec) launch("Recommendations",rec+" settings with guidance","guide",()=>openList("advice"));
   if(otherDraft()) launch("Compare Plans",otherDraft().name+" → "+draft().name,"compare",()=>openList("comparePlans"));
   if(expert && snapshot && menu.files.length) launch("Compare profile with screenshots",count(menu.items.filter(pictureDifference).length)+" Deviations · only comparable values","compare",()=>openList("mismatch"));
   else if (db.profiles.some(p=>p.version===version)) launch("Compare profiles","Differences by BIOS menu","compare",()=>$("tabs").querySelector('[data-tab="profiles"]').click());
-  wrap.append(text("h2","My configuration"),list);
+  wrap.append(text("h2","My configuration"),list,firmwareCoverage(menu));
   rows.append(wrap);
   syncRelease();
   panel.append(text("small","Compare values"),text("h2","Profile, default and plan"));
+  if (isReference470(menu.fw)) {
+    panel.append(note("The BIOS Main tab summarizes the system. The Hardware details section here shows what Windows reported at startup. BIOS screenshot 2 records the earlier firmware view."),
+      pictureButton([2]));
+  }
   for (const [title,help] of [["Configured",snapshot?profileLabel(snapshot)+" · experimental mapping.":"Select an export on the left. The mapping is experimental."],
     ["Default","The static default from the firmware."],
     ["Custom","Click + to save a value for your plan."]]) {
@@ -792,6 +795,44 @@ function homePage(page) {
   }
   panel.append(note(menu.files.length?"Images show earlier settings and can be viewed separately.":"The menus for this version are reconstructed from the firmware."));
   $("counts").textContent="BIOS "+version+" · "+count(menu.tabs.filter(t=>t[1]!=null).length)+" Tab";
+}
+
+function coverageRows(board) {
+  const detached={label:"No board tab path",forms:0,withImages:0,inferred:0,unresolved:0};
+  const tabs=board.tabs.map(([label,id])=>({label,id,forms:0,withImages:0,inferred:0,unresolved:0}));
+  const roots=new Map(tabs.filter(row=>row.id!=null).map(row=>[row.id,row]));
+  for (const page of board.pages) {
+    const row=roots.get(page.route?.[0].id) ?? detached;
+    row.forms++;
+    if (page.images.length) row.withImages++;
+    if (page.route && assumedEntry(page.route,board)) row.inferred++;
+    row.unresolved+=page.items.filter(item=>item.unclear && item.row.target==null).length;
+  }
+  return [...tabs,detached];
+}
+
+function firmwareCoverage(board) {
+  const report=text("details",undefined,"access firmwareCoverage");
+  const rows=coverageRows(board);
+  const tabs=rows.slice(0,-1);
+  report.append(text("summary","Firmware coverage · "+tabs.filter(t=>t.id!=null).length+"/"+tabs.length+" board tabs"));
+  const table=text("table");
+  const header=table.createTHead().insertRow();
+  for (const label of ["BIOS menu","Forms","With images","Inferred paths","Unresolved rows"]) {
+    const th=text("th",label);th.scope="col";header.append(th);
+  }
+  const body=table.createTBody();
+  for (const row of rows) {
+    const tr=body.insertRow(),th=text("th",row.label);th.scope="row";tr.append(th);
+    for (const value of [row.forms,row.withImages,row.inferred,row.unresolved]) {
+      tr.insertCell().textContent=row.id===null?"—":count(value);
+    }
+  }
+  const scroll=text("div",undefined,"coverageTable");scroll.tabIndex=0;
+  scroll.setAttribute("role","region");scroll.setAttribute("aria-label","Coverage by BIOS menu");
+  scroll.append(table);
+  report.append(scroll,note("Images are historical cross-checks. Inferred paths join a tab through a reconstructed link. Unresolved rows have ambiguous or missing field or link mappings. Device visibility remains open."));
+  return report;
 }
 
 function variantEvidence(panel) {
@@ -823,8 +864,7 @@ function pageOverview(page) {
   const rows=$("rows"),panel=$("inspector");
   const isMain=page.id===menu.tabs.find(([name])=>name==="Main")?.[1];
   if (isMain) {
-    group(rows,"System · Windows",pair("Motherboard",device.board || "Unknown"),pair("Processor",device.cpu || "Unknown"),
-      pair("Reported BIOS",device.version || "Unknown"));
+    rows.append(systemInventoryCard());
     const linked=menu.items.filter(i=>i.q && i.page.route);
     const inferred=linked.filter(i=>assumedEntry(i.page.route));
     const archive=group(rows,"Local archive · BIOS "+version,pair("FormSets",menu.fw.modules.length),
@@ -1008,7 +1048,7 @@ function draftImpact(item,value){
     " · Open cases "+count(open)+(own.blocked?" · Lock condition met for the draft.":"");
 }
 // Count fields once on their canonical route. Detail views still use the path the user followed.
-function conditionReport(trigger){
+function conditionReport(trigger,initialMode,restore){
   if(!draft() || pendingEdit)return;
   const active=draft(),missing=active.base && !basis(active);
   const {actions,open}=beginDialog(trigger?"Affected Plan values":"Check dependencies",
@@ -1035,6 +1075,7 @@ function conditionReport(trigger){
   const panel=text("div",undefined,"audit");
   const controls=text("div",undefined,"toolbar");
   const list=text("div",undefined,"reviewList"),summary=note(""),tabs=text("div",undefined,"reviewFilters");
+  const causeActions=text("div",undefined,"causeActions");
   const search=text("input");search.type="search";search.placeholder="Search for setting, path, or trigger";search.setAttribute("aria-label",search.placeholder);
   const origin=select("Plan values",[["focus","Own + newly locked"],["all","All Plan values"],["own","Own values"],["base","Base profile"]],
     !trigger && records.some(r=>r.own)?"focus":"all",refresh);
@@ -1042,7 +1083,8 @@ function conditionReport(trigger){
   const cause=select("Open triggers",[],"",refresh);
   cause.style.maxWidth="100%";
   controls.append(origin,scope,cause);
-  let mode=trigger?"all":records.some(r=>r.own && r.findings.some(f=>f.result===true))?"blocked":"all";
+  let mode=initialMode ?? (trigger?"all":records.some(r=>r.own && r.findings.some(f=>f.result===true))?"blocked":"all");
+  let rowLimit=restore?.limit ?? 60;
   function refresh(){
     const term=search.value.trim().toLowerCase();
     const filtered=[];
@@ -1067,8 +1109,9 @@ function conditionReport(trigger){
     }
     let shown=filtered.filter(e=>matches(e,mode));
     cause.hidden=mode!=="unknown";
+    causeActions.replaceChildren();
     if(!cause.hidden){
-      const counts=new Map(),selected=cause.value;
+      const counts=new Map(),selected=restore?.cause ?? cause.value;
       for(const entry of shown){
         entry.causes=new Set();
         for(const f of entry.rules) if(f.result==null){
@@ -1077,10 +1120,23 @@ function conditionReport(trigger){
         for(const reason of entry.causes) counts.set(reason,(counts.get(reason)||0)+1);
       }
       cause.replaceChildren(new Option("All open triggers",""));
-      for(const [reason,n] of [...counts].sort((a,b)=>b[1]-a[1])) cause.add(new Option(count(n)+" · "+reason,reason));
+      const ranked=[...counts].sort((a,b)=>b[1]-a[1]);
+      for(const [reason,n] of ranked) cause.add(new Option(count(n)+" · "+reason,reason));
       if(counts.has(selected)){
         cause.value=selected;
         shown=shown.filter(e=>e.causes.has(selected));
+      }
+      if (ranked.length) {
+        causeActions.append(text("small","Most common unresolved causes"));
+        for (const [reason,n] of ranked.slice(0,3)) {
+          const b=button(count(n)+" · "+reason,()=>{
+            cause.value=cause.value===reason?"":reason;
+            refresh();
+            cause.focus();
+          },"node");
+          b.setAttribute("aria-pressed",String(cause.value===reason));
+          causeActions.append(b);
+        }
       }
     }
     const own=shown.filter(e=>e.r.own).length;
@@ -1089,11 +1145,18 @@ function conditionReport(trigger){
     if(!shown.length)list.append(note(trigger && !records.length?"No clear references found in planned fields.":"No matches in this selection. Change filter or search term."));
     let cursor=0;
     function append(){
-      const end=Math.min(cursor+60,shown.length);
+      const end=Math.min(rowLimit,shown.length);
       for(;cursor<end;cursor++){
         const {r,rules,blocked,unknown,added}=shown[cursor],i=r.i;
         const f=rules.find(x=>mode==="unknown"?x.result==null && (!cause.value || x.causes?.has(cause.value) || (x.reason || x.label)===cause.value):x.result===true) || rules.find(x=>x.result==null) || rules[0];
-        const row=button("",()=>{editor.close();openPage(pathTo(i.page),i);if(matchMedia("(max-width:1120px)").matches)showPanel("withDetails");},"auditRow");
+        const row=button("",()=>{
+          const previous={search:search.value,origin:origin.value,scope:scope.value,cause:cause.value,
+            top:list.scrollTop,dialogTop:editor.scrollTop,limit:rowLimit,focus:cursorIndex};
+          editor.close();
+          openPage(pathTo(i.page),i,()=>conditionReport(trigger,mode,previous));
+          if(matchMedia("(max-width:1120px)").matches)showPanel("withDetails");
+        },"auditRow");
+        const cursorIndex=cursor;
         const label=text("strong",i.name+" · "+displayValue(i.q,planned(i)));
         const status=text("span",(r.own?"Own":"Base")+" · "+(added?"Newly blocked":blocked?"Blocked":unknown?"Open":"No lock")+(blocked && unknown?" + open":""),blocked?"warn":"meta");
         const drivers=Array.from(f.inputs||[],x=>x.name+" = "+displayValue(x.q,planned(x))).join(" · ");
@@ -1102,18 +1165,24 @@ function conditionReport(trigger){
         list.append(row);
       }
       if(cursor<shown.length){
-        const more=button("Show more",()=>{more.remove();append();},"action");list.append(more);
+        const more=button("Show more",()=>{more.remove();rowLimit+=60;append();},"action");list.append(more);
       }
     }
     append();
   }
   search.oninput=refresh;
-  panel.append(note(trigger?"Only rules with a clear reference to this setting. Other conditions may also apply.":"Simulation · "+count(evaluated)+" Plan values, of which "+count(unconditional)+" no recognized rule. One reconstructed path per field. Visibility on device open."),search,controls,tabs,summary,list);
+  panel.append(note(trigger?"Only rules with a clear reference to this setting. Other conditions may also apply.":"Simulation · "+count(evaluated)+" Plan values, of which "+count(unconditional)+" no recognized rule. One reconstructed path per field. Visibility on device open."),search,controls,tabs,causeActions,summary,list);
   if(missing)panel.prepend(text("p","Base profile missing. Only own entries are available.","note warn"));
   if(active.eco && !trigger)panel.append(note("Check ECO Plan target from image 110 separately without a clear field."));
   editor.append(panel);
   actions.append(button("Close",()=>editor.close(),"action"));
-  refresh();open(search);
+  if(restore) {
+    search.value=restore.search;origin.value=restore.origin;scope.value=restore.scope;
+  }
+  refresh();
+  const previous=restore;restore=undefined;
+  open(previous?list.querySelectorAll(".auditRow")[previous.focus]:search);
+  if(previous){list.scrollTop=previous.top;editor.scrollTop=previous.dialogTop;}
 }
 
 function planDependencies(panel,item) {
@@ -1147,11 +1216,16 @@ function menuDetail(item) {
   const path = listing() ? item.path : routeName(menu.pages,trail);
   const dismiss=button("×",closePanels,"close dismiss");
   dismiss.setAttribute("aria-label","Close details");
-  panel.replaceChildren(dismiss,text("small",expert?type:q?"Setting":dest?"Submenu":"Information"),text("h2",name),note(path));
+  const heading=text("div",undefined,"detailHeading");
+  heading.append(text("small",expert?type:q?"Setting":dest?"Submenu":"Information"),text("h2",name),note(path));
+  panel.replaceChildren(dismiss,heading);
+  appendHistoricalHelp(panel,item);
+  panel.append(button("Copy setting report …",()=>settingReport(item),"libraryLink"));
   if (expert && (q || link)) planDependencies(panel,item);
   if (listing()) panel.append(button("Open menu  ›",()=>openPage(routeFor(page),item),"node hi"));
   if(expert) panel.append(note(shortLabel(m)+"  ·  Form "+hex(form.id)));
   if (listing() && assumedEntry(page.route)) panel.append(note("AMD Overclocking path inferred from screenshots."));
+  if (!q) appendSetupNote470(panel,item);
   if (!q && row.observations) {
     panel.append(pictureButton(row.images),pair("Capture",row.observations[0].text));
     if (ecoRow(item)) {
@@ -1169,13 +1243,11 @@ function menuDetail(item) {
     if(expert && draft() && ruleSource(m,q.id)===item && editable(q)) panel.append(button("Affected Plan values  ›",()=>conditionReport(item),"libraryLink"));
     valuePanel(panel,item);
     if (expert) {
-      if(filter==="advice")guidance(panel,item);
+      if(filter==="advice" || setupNote470(item))guidance(panel,item);
       accessDetails(panel,routeFor(page));
       if (q.help) panel.append(text("p",q.help));
     } else {
-      const values=panel.lastChild;
-      guidance(panel,item);
-      if(values.classList.contains("values")) panel.append(values);
+      guidance(panel,item,false);
       if (row.dimmed) panel.append(note("This row is grayed out in the capture."));
       if (!row.images) panel.append(note("Only confirmed in firmware. Visibility unknown."));
       if (variants(m)) panel.append(note("Active AMD variant unknown."));

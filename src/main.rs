@@ -2,6 +2,7 @@
 mod desktop;
 mod firmware;
 mod hii;
+mod inventory;
 mod library;
 mod navigation;
 mod plan;
@@ -48,16 +49,21 @@ fn system_value(key: PCWSTR, name: PCWSTR) -> Option<String> {
     )
 }
 fn root() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(base) = exe
-            .ancestors()
-            .skip(1)
-            .take(4)
-            .find(|p| p.join("Originals").is_dir())
-    {
+    let exe = std::env::current_exe().ok();
+    workspace_root(exe.as_deref(), std::env::current_dir().unwrap_or_default())
+}
+fn workspace_root(exe: Option<&Path>, cwd: PathBuf) -> PathBuf {
+    if let Some(base) = exe.and_then(|exe| {
+        exe.ancestors().skip(1).take(4).find(|p| {
+            p.join("Originals").is_dir()
+                || (p.join("SHA256.json").is_file()
+                    && p.join("Database").is_dir()
+                    && exe.parent() == Some(*p))
+        })
+    }) {
         return base.to_owned();
     }
-    std::env::current_dir().unwrap_or_default()
+    cwd
 }
 fn stamps(root: &Path) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
     let mut items = Vec::new();
@@ -111,6 +117,14 @@ struct Hardware {
     modules: String,
     ram: String,
     cooling: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    cooling_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    cooling_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    radiator: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    m2_5: String,
     gpu: String,
     compact: bool,
 }
@@ -120,7 +134,17 @@ fn hardware(bytes: &[u8]) -> Result<Hardware> {
         h.goal.as_str(),
         "balanced" | "gaming" | "quiet" | "speed" | "stable" | "eco"
     ) || !matches!(h.modules.as_str(), "" | "1" | "2" | "4")
-        || [&h.ram, &h.cooling, &h.gpu]
+        || !matches!(
+            h.cooling_type.as_str(),
+            "" | "compact_air" | "single_tower" | "dual_tower" | "aio" | "custom_liquid" | "other"
+        )
+        || !matches!(
+            h.radiator.as_str(),
+            "" | "120" | "140" | "240" | "280" | "360" | "420" | "other"
+        )
+        || (!h.radiator.is_empty() && !matches!(h.cooling_type.as_str(), "aio" | "custom_liquid"))
+        || !matches!(h.m2_5.as_str(), "" | "occupied" | "free")
+        || [&h.ram, &h.cooling, &h.gpu, &h.cooling_model]
             .iter()
             .any(|v| v.chars().count() > 80 || v.chars().any(char::is_control))
     {
@@ -132,7 +156,48 @@ fn hardware(bytes: &[u8]) -> Result<Hardware> {
 #[test]
 fn hardware_fields() {
     let valid = r#"{"goal":"eco","modules":"4","ram":"Kit","gpu":"","cooling":"","compact":false}"#;
-    assert!(hardware(valid.as_bytes()).is_ok());
+    let legacy = valid.replace("\"cooling\":\"\"", "\"cooling\":\"Keep this note\"");
+    let loaded = hardware(legacy.as_bytes()).unwrap();
+    assert_eq!(loaded.cooling, "Keep this note");
+    assert!(loaded.m2_5.is_empty());
+    let mut slot: serde_json::Value = serde_json::from_str(&legacy).unwrap();
+    for state in ["occupied", "free"] {
+        slot["m2_5"] = json!(state);
+        assert_eq!(
+            hardware(&serde_json::to_vec(&slot).unwrap()).unwrap().m2_5,
+            state
+        );
+    }
+    slot["m2_5"] = json!("automatic");
+    assert!(hardware(&serde_json::to_vec(&slot).unwrap()).is_err());
+    assert!(
+        loaded.cooling_type.is_empty()
+            && loaded.cooling_model.is_empty()
+            && loaded.radiator.is_empty()
+    );
+    let with_cooler = |kind: &str, radiator: &str, model: &str| {
+        let mut data: serde_json::Value = serde_json::from_str(&legacy).unwrap();
+        data["cooling_type"] = json!(kind);
+        data["cooling_model"] = json!(model);
+        data["radiator"] = json!(radiator);
+        hardware(&serde_json::to_vec(&data).unwrap())
+    };
+    for (kind, size) in [
+        ("aio", "360"),
+        ("custom_liquid", "other"),
+        ("dual_tower", ""),
+    ] {
+        let settings = with_cooler(kind, size, "Example").unwrap();
+        assert_eq!(settings.radiator, size);
+        assert_eq!(settings.cooling, loaded.cooling);
+        let reloaded = hardware(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(reloaded.cooling_type, kind);
+        assert_eq!(reloaded.cooling_model, "Example");
+    }
+    assert!(with_cooler("dual_tower", "360", "").is_err());
+    assert!(with_cooler("aio", "999", "").is_err());
+    assert!(with_cooler("arbitrary", "", "").is_err());
+    assert!(with_cooler("aio", "", &"A".repeat(81)).is_err());
     for bad in [
         valid.replace("eco", "auto"),
         valid.replace('4', "8"),
@@ -143,9 +208,14 @@ fn hardware_fields() {
     }
 }
 
-fn worker(commands: Receiver<String>, handle: usize, send: impl Fn(String)) {
+fn worker(
+    commands: Receiver<String>,
+    handle: usize,
+    send: impl Fn(String) + Clone + Send + 'static,
+) {
     let root = root();
     let mut snapshot = stamps(&root);
+    let mut profile_change_reported = false;
     let mut initialized = false;
     let auto = root.join("Database/auto-update");
     let mut lib = library::Library::default();
@@ -154,12 +224,25 @@ fn worker(commands: Receiver<String>, handle: usize, send: impl Fn(String)) {
             Ok(s) => s,
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
-                if !initialized || stamps(&root) == snapshot {
-                    continue;
+                if initialized && !profile_change_reported && stamps(&root) != snapshot {
+                    profile_change_reported = true;
+                    send(json!({"profilesChanged":true}).to_string());
                 }
-                "load".to_owned()
+                continue;
             }
         };
+        if let Some(url) = command.strip_prefix("source:") {
+            let opened = desktop::open_source(url);
+            send(
+                json!({"sourceStatus":if opened {
+                    "Link sent to your default browser."
+                } else {
+                    "Windows could not open the default browser."
+                }})
+                .to_string(),
+            );
+            continue;
+        }
         if let Some(value) = command
             .strip_prefix("appearance:")
             .filter(|s| valid_appearance(s))
@@ -295,7 +378,14 @@ fn worker(commands: Receiver<String>, handle: usize, send: impl Fn(String)) {
             send(json!({"automatic":auto.is_file(),"error":error}).to_string());
         }
         if command == "load" {
+            if !initialized {
+                let report = send.clone();
+                std::thread::spawn(move || {
+                    report(json!({"inventory":inventory::read()}).to_string());
+                });
+            }
             snapshot = stamps(&root);
+            profile_change_reported = false;
             lib = library::load(&root);
             check = !initialized && auto.is_file();
             let appearance = library::read(&root.join("Database/appearance"), 32)

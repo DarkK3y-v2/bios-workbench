@@ -1,22 +1,143 @@
 use crate::Result;
-use std::{cell::RefCell, ptr, sync::mpsc};
+use std::{
+    cell::{Cell, RefCell},
+    ptr,
+    sync::mpsc,
+};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
     Win32::{
         Foundation::*,
-        System::{Com::*, LibraryLoader::GetModuleHandleW},
+        Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute},
+        System::{
+            Com::*,
+            LibraryLoader::GetModuleHandleW,
+            WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+        },
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
     core::*,
 };
 
+pub(crate) fn allowed_source(url: &str) -> bool {
+    matches!(
+        url,
+        "https://www.amd.com/en/products/processors/desktops/ryzen/9000-series/amd-ryzen-9-9950x3d.html"
+            | "https://www.amd.com/en/products/processors/technologies/expo.html"
+            | "https://www.amd.com/en/resources/support-articles/faqs/CPU-PB2.html"
+            | "https://docs.amd.com/r/en-US/68886-ryzen-master-user-guide/CPU"
+            | "https://www.amd.com/en/resources/support-articles/faqs/TS-TIPS.html"
+            | "https://pg.asrock.com/mb/amd/X870E%20Nova%20WiFi/bios.html"
+            | "https://pg.asrock.com/mb/AMD/X870E%20Nova%20WiFi/index.asp#Specification"
+            | "https://download.asrock.com/Manual/Software/AMD%20X870/Software_BIOS%20Setup%20Guide_English.pdf"
+            | "https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/user-guides/53987_1.pdf"
+    )
+}
+
+pub(crate) fn open_source(url: &str) -> bool {
+    if !allowed_source(url) {
+        return false;
+    }
+    // Wait for Windows on the worker, keeping the WebView message loop responsive.
+    if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+        return false;
+    }
+    let launched = windows::Foundation::Uri::CreateUri(&HSTRING::from(url))
+        .and_then(|uri| windows::System::Launcher::LaunchUriAsync(&uri))
+        .and_then(|operation| operation.get());
+    unsafe { RoUninitialize() };
+    launched.unwrap_or(false)
+}
+
+#[test]
+fn source_links_are_explicit() {
+    let guide = include_str!("guide.js");
+    let urls: Vec<_> = guide
+        .split('"')
+        .filter(|s| s.starts_with("www.amd.com/") || s.starts_with("docs.amd.com/"))
+        .collect();
+    assert_eq!(urls.len(), 5);
+    for path in urls {
+        let url = format!("https://{path}");
+        assert!(allowed_source(&url));
+        assert!(!allowed_source(&format!("{url}?redirect=file:///C:/")));
+        assert!(!allowed_source(&format!("http://{path}")));
+    }
+    assert!(!allowed_source("file:///C:/Windows/explorer.exe"));
+    let asrock = include_str!("menu.js")
+        .split('"')
+        .find(|s| s.starts_with("https://pg.asrock.com/"))
+        .unwrap();
+    assert!(allowed_source(asrock));
+    assert!(!allowed_source(&asrock.replace("Nova", "Challenger")));
+    assert!(!allowed_source(&format!("{asrock}?redirect=file:///C:/")));
+    let spec = include_str!("view.js")
+        .split('"')
+        .find(|s| s.starts_with("https://pg.asrock.com/"))
+        .unwrap();
+    assert!(allowed_source(spec));
+    assert!(!allowed_source(&spec.replace("#Specification", "#BIOS")));
+    let setup = guide
+        .split('"')
+        .find(|s| s.starts_with("https://download.asrock.com/Manual/"))
+        .unwrap();
+    assert!(allowed_source(setup));
+    assert!(!allowed_source(&format!("{setup}?file=other")));
+    let raid = guide
+        .split('"')
+        .find(|s| s.ends_with("/53987_1.pdf"))
+        .unwrap();
+    assert!(allowed_source(raid));
+    assert!(!allowed_source(&raid.replace("53987_1", "other")));
+}
+
 thread_local! {
     static CONTROLLER:RefCell<Option<ICoreWebView2Controller>>=const{RefCell::new(None)};
+    static INTEGRATED_CAPTION: Cell<bool> = const { Cell::new(false) };
+}
+
+fn color_caption(hwnd: HWND, theme: &str) {
+    let color: u32 = match theme {
+        "light" => 0x00ff_ffff,
+        "oled" => 0,
+        _ => 0x0019_1410,
+    };
+    // Keep the remaining Windows resize frame in the same color as the title bar.
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ptr::from_ref(&color).cast(), 4);
+    }
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_NCCALCSIZE if wp.0 != 0 && INTEGRATED_CAPTION.get() => {
+                let params = lp.0 as *mut NCCALCSIZE_PARAMS;
+                let top = (*params).rgrc[0].top;
+                let _ = DefWindowProcW(hwnd, msg, wp, lp);
+                let dpi = GetDpiForWindow(hwnd);
+                (*params).rgrc[0].top = top
+                    + GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
+                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            }
+            WM_MOVE | WM_MOVING => {
+                if let Some(controller) = CONTROLLER.with(|slot| slot.borrow().clone()) {
+                    let _ = controller.NotifyParentWindowPositionChanged();
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            WM_DPICHANGED => {
+                let bounds = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    bounds.left,
+                    bounds.top,
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             WM_SIZE => {
                 CONTROLLER.with(|slot| {
                     let controller = slot.borrow().clone();
@@ -25,6 +146,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         && GetClientRect(hwnd, &mut bounds).is_ok()
                     {
                         let _ = c.SetBounds(bounds);
+                        if wp.0 != SIZE_MINIMIZED as usize
+                            && INTEGRATED_CAPTION.get()
+                            && let Ok(view) = c.CoreWebView2()
+                        {
+                            let state = if wp.0 == SIZE_MAXIMIZED as usize {
+                                w!("{\"windowMaximized\":true}")
+                            } else {
+                                w!("{\"windowMaximized\":false}")
+                            };
+                            let _ = view.PostWebMessageAsJson(state);
+                        }
                     }
                 });
             }
@@ -36,6 +168,45 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
         LRESULT(0)
+    }
+}
+
+#[test]
+fn dpi_change_applies_the_suggested_window_bounds() {
+    let suggested = RECT {
+        left: 164,
+        top: 120,
+        right: 1284,
+        bottom: 880,
+    };
+    unsafe {
+        let window = CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            20,
+            20,
+            900,
+            600,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let result = window_proc(
+            window,
+            WM_DPICHANGED,
+            WPARAM(144 | (144 << 16)),
+            LPARAM(ptr::from_ref(&suggested) as isize),
+        );
+        let mut actual = RECT::default();
+        let measured = GetWindowRect(window, &mut actual);
+        DestroyWindow(window).unwrap();
+        measured.unwrap();
+        assert_eq!(result.0, 0);
+        assert_eq!(actual, suggested);
     }
 }
 
@@ -133,9 +304,11 @@ pub fn run() -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
-            hInstance: HINSTANCE(GetModuleHandleW(None)?.0),
+            hInstance: instance,
+            hIcon: LoadIconW(Some(instance), PCWSTR(1 as _))?,
             lpszClassName: w!("BIOSWorkbench"),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
@@ -170,6 +343,22 @@ pub fn run() -> Result<()> {
         settings.SetAreDefaultContextMenusEnabled(false)?;
         settings.SetAreHostObjectsAllowed(false)?;
         settings.SetIsStatusBarEnabled(false)?;
+        let integrated_caption = settings
+            .cast::<ICoreWebView2Settings9>()
+            .is_ok_and(|settings| settings.SetIsNonClientRegionSupportEnabled(true).is_ok());
+        if integrated_caption {
+            INTEGRATED_CAPTION.set(true);
+            color_caption(window, "dark");
+            SetWindowPos(
+                window,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+        }
         let mut token = 0;
         view.add_NewWindowRequested(
             &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
@@ -196,10 +385,34 @@ pub fn run() -> Result<()> {
         view.add_WebMessageReceived(
             &WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
                 if let Some(a) = args {
+                    // The only allowed navigation is the embedded NavigateToString document.
+                    let mut source = PWSTR(ptr::null_mut());
+                    a.Source(&mut source)?;
+                    if CoTaskMemPWSTR::from(source).to_string() != "about:blank" {
+                        return Ok(());
+                    }
                     let mut msg = PWSTR(ptr::null_mut());
                     a.TryGetWebMessageAsString(&mut msg)?;
                     let text = CoTaskMemPWSTR::from(msg).to_string();
+                    if let Some(theme @ ("light" | "dark" | "oled")) = text.strip_prefix("caption:") {
+                        if integrated_caption {
+                            color_caption(window, theme);
+                        }
+                        return Ok(());
+                    }
+                    if let Some(action) = text.strip_prefix("window:") {
+                        let system_command = match action {
+                            "minimize" => SC_MINIMIZE,
+                            "toggle" if IsZoomed(window).as_bool() => SC_RESTORE,
+                            "toggle" => SC_MAXIMIZE,
+                            "close" => SC_CLOSE,
+                            _ => return Ok(()),
+                        };
+                        let _ = PostMessageW(Some(window), WM_SYSCOMMAND, WPARAM(system_command as usize), LPARAM(0));
+                        return Ok(());
+                    }
                     let allowed = matches!(text.as_str(), "portable" | "load" | "check" | "update" | "auto-on" | "auto-off" | "import-profile" | "import-bios" | "import-online" | "import-plan")
+                        || text.strip_prefix("source:").is_some_and(allowed_source)
                         || text.strip_prefix("appearance:").is_some_and(crate::valid_appearance)
                         || (text.starts_with("plan:") && text.len()<=512000)
                         || (text.starts_with("hardware:") && text.len()<=4096)
@@ -213,6 +426,8 @@ pub fn run() -> Result<()> {
                     {
                             let reply=if pending=="portable"{
                                 serde_json::json!({"portableError":"Database busy."})
+                            } else if pending.starts_with("source:"){
+                                serde_json::json!({"sourceStatus":"Workbench is busy. Please try again."})
                             } else if pending.starts_with("hardware:"){
                                 serde_json::json!({"hardwareError":"Database busy. Please save again."})
                             } else if pending.starts_with("details:"){
@@ -241,6 +456,18 @@ pub fn run() -> Result<()> {
             });
         });
         let page = include_str!("index.html")
+            .replace(
+                "/* HISTORICAL HELP */",
+                &include_str!("historical-help-4.70.json").replace('<', "\\u003c"),
+            )
+            .replace(
+                "/* CAPTION */",
+                if integrated_caption {
+                    "integratedCaption"
+                } else {
+                    ""
+                },
+            )
             .replace("/* STYLE */", include_str!("style.css"))
             .replace(
                 "/* SCRIPT */",
